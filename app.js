@@ -2631,15 +2631,43 @@
   }
 
   let recordingActionKey = null;
+  const CODE_TO_KEY = {
+    Space: 'Space', Minus: '-', Equal: '=', BracketLeft: '[', BracketRight: ']',
+    NumpadAdd: '=', NumpadSubtract: '-'
+  };
+  function codeToCanonicalKey(e) {
+    const c = e.code || '';
+    if (/^Key([A-Z])$/.test(c)) return c.slice(3);
+    if (/^Digit([0-9])$/.test(c)) return c.slice(5);
+    if (/^Numpad([0-9])$/.test(c)) return c.slice(6);
+    if (CODE_TO_KEY[c]) return CODE_TO_KEY[c];
+    let key = e.key || '';
+    if (key === ' ') return 'Space';
+    if (key === '+') return '=';
+    if (key.length === 1) return key.toUpperCase();
+    return key;
+  }
   function eventToCombo(e) {
     const parts = [];
     if (e.ctrlKey || e.metaKey) parts.push('Ctrl');
     if (e.altKey) parts.push('Alt');
     if (e.shiftKey) parts.push('Shift');
-    let key = e.key;
-    if (['Control', 'Shift', 'Alt', 'Meta'].includes(key)) return null;
-    if (key === ' ') key = 'Space'; else if (key === '+') key = '='; else if (key.length === 1) key = key.toUpperCase();
-    parts.push(key); return parts.join('+');
+    const rawKey = e.key || '';
+    if (['Control', 'Shift', 'Alt', 'Meta'].includes(rawKey)) return null;
+    const key = codeToCanonicalKey(e);
+    if (!key) return null;
+    parts.push(key);
+    return parts.join('+');
+  }
+  function isTextEditingElement(el) {
+    if (!el) return false;
+    const tag = el.tagName;
+    if (tag === 'TEXTAREA') return true;
+    if (tag === 'INPUT') {
+      const t = (el.type || 'text').toLowerCase();
+      return ['text', 'search', 'number', 'email', 'url', 'password', 'tel'].includes(t);
+    }
+    return !!el.isContentEditable;
   }
 
   function updateShortcutLabels() {
@@ -2700,45 +2728,83 @@
     openAbout: () => openModal('modalAbout')
   };
 
-  // Intercept all browser shortcuts except Ctrl+W and Alt+F4
-  window.addEventListener('keydown', (e) => {
+  // Intercept all browser shortcuts (except Ctrl+W and Alt+F4) and dispatch app shortcuts across any keyboard layout
+  window.addEventListener('keydown', async (e) => {
     const k = (e.key || '').toLowerCase();
     const c = (e.code || '').toLowerCase();
     if ((e.ctrlKey || e.metaKey) && (k === 'w' || c === 'keyw')) return;
     if (e.altKey && (k === 'f4' || c === 'f4')) return;
-    const inInput = ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName);
-    if (inInput) {
-      if ((e.ctrlKey || e.metaKey) && !['a', 'c', 'v', 'x', 'z', 'y'].includes(k)) e.preventDefault();
-      else if (/^f([1-9]|1[0-2])$/i.test(e.key || '')) e.preventDefault();
-      return;
-    }
-    e.preventDefault();
-  }, { capture: true });
 
-  window.addEventListener('keydown', async (e) => {
     if (recordingActionKey) {
-      e.preventDefault(); const combo = eventToCombo(e);
-      if (combo) { state.shortcuts[recordingActionKey].combo = combo; recordingActionKey = null; await Storage.setSetting('shortcuts', state.shortcuts); renderShortcutsModal(); updateShortcutLabels(); }
+      e.preventDefault(); e.stopPropagation();
+      const combo = eventToCombo(e);
+      if (combo) {
+        state.shortcuts[recordingActionKey].combo = combo;
+        recordingActionKey = null;
+        await Storage.setSetting('shortcuts', state.shortcuts);
+        renderShortcutsModal();
+        updateShortcutLabels();
+      }
       return;
     }
-    if (state.tool === 'text' && state.pendingTextPos) {
-      const tag = document.activeElement?.tagName;
-      if (!['INPUT', 'TEXTAREA', 'SELECT'].includes(tag)) {
-        if (e.key === 'Escape') { $('textToolArea').value = ''; state.pendingTextPos = null; overlayCtx.clearRect(0, 0, state.project.width, state.project.height); return; }
-        if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); commitTextTool(); return; }
-        $('textToolArea')?.focus({ preventScroll: true });
+
+    const inText = isTextEditingElement(document.activeElement);
+    if (state.tool === 'text' && state.pendingTextPos && !inText) {
+      if (e.key === 'Escape') {
+        e.preventDefault(); e.stopPropagation();
+        $('textToolArea').value = ''; state.pendingTextPos = null;
+        overlayCtx.clearRect(0, 0, state.project.width, state.project.height);
+        return;
+      }
+      if (e.key === 'Enter' && !e.shiftKey) {
+        e.preventDefault(); e.stopPropagation();
+        commitTextTool();
+        return;
+      }
+      $('textToolArea')?.focus({ preventScroll: true });
+      return;
+    }
+
+    const canonical = codeToCanonicalKey(e).toLowerCase();
+    if (inText) {
+      if ((e.ctrlKey || e.metaKey) && !['a', 'c', 'v', 'x', 'z', 'y'].includes(canonical)) {
+        e.preventDefault();
+      } else if (/^f([1-9]|1[0-2])$/i.test(e.key || '')) {
+        e.preventDefault();
+      } else {
+        return;
+      }
+    } else {
+      e.preventDefault();
+    }
+
+    if (!inText) {
+      if (e.code === 'Space') { e.stopPropagation(); state.spacePressed = true; updateCursorAppearance(); return; }
+      if (e.key === 'Enter' && state.transform.active) { e.stopPropagation(); applyFreeTransform(); return; }
+      if (e.key === 'Escape') {
+        if (state.transform.active) { e.stopPropagation(); cancelFreeTransform(); return; }
+        const openModalEl = document.querySelector('.modal.open');
+        if (openModalEl) { e.stopPropagation(); openModalEl.classList.remove('open'); return; }
+        $('toolFlyout')?.classList.remove('open');
+        document.querySelectorAll('.dropdown-menu').forEach(m => m.classList.remove('open'));
+      }
+    }
+
+    const combo = eventToCombo(e);
+    if (!combo) return;
+    const upper = combo.toUpperCase();
+    for (const [act, cfg] of Object.entries(state.shortcuts)) {
+      if (cfg.combo && cfg.combo.toUpperCase() === upper && ACTION_HANDLERS[act]) {
+        e.stopPropagation();
+        ACTION_HANDLERS[act]();
         return;
       }
     }
-    if (['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName)) return;
-    if (e.code === 'Space') { e.preventDefault(); state.spacePressed = true; updateCursorAppearance(); return; }
-    if (e.key === 'Enter' && state.transform.active) { applyFreeTransform(); return; }
-    if (e.key === 'Escape' && state.transform.active) { cancelFreeTransform(); return; }
-    const combo = eventToCombo(e); if (!combo) return;
-    for (const [act, cfg] of Object.entries(state.shortcuts)) {
-      if (cfg.combo.toUpperCase() === combo.toUpperCase() && ACTION_HANDLERS[act]) { e.preventDefault(); ACTION_HANDLERS[act](); return; }
+    if (upper === 'CTRL+Y' && ACTION_HANDLERS.redo) {
+      e.stopPropagation();
+      ACTION_HANDLERS.redo();
     }
-  });
+  }, { capture: true });
   window.addEventListener('keyup', (e) => { if (e.code === 'Space') { state.spacePressed = false; updateCursorAppearance(); } });
 
   function wireUI() {
@@ -2964,7 +3030,7 @@
     if ($('fgSwatch')) $('fgSwatch').style.background = state.fgColor;
     if ($('bgSwatch')) $('bgSwatch').style.background = state.bgColor;
     if ($('hexInput')) $('hexInput').value = state.fgColor.toUpperCase();
-    if (prefs.tool && typeof selectTool === 'function') selectTool(prefs.tool);
+    if (prefs.tool && typeof setTool === 'function') setTool(prefs.tool);
   }
 
   function renderLiveTextPreview() {
