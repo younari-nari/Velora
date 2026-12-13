@@ -716,6 +716,7 @@
     tool: 'brush',
     fgColor: '#7C5CFF',
     bgColor: '#FFFFFF',
+    recentColors: [],
     hsv: { h: 252, s: 0.64, v: 1 },
     brush: {
       presetId: 'b_1',
@@ -750,7 +751,7 @@
     selection: { active: false, maskCanvas: null, maskCtx: null, pathPoints: [], rect: null, ellipse: null },
     polyLassoActive: false,
     patch: { phase: 'idle', points: [], maskCanvas: null, bbox: null, dragStart: null, curDelta: { x: 0, y: 0 } },
-    transform: { active: false, origCanvas: null, cx: 0, cy: 0, w: 0, h: 0, scaleX: 1, scaleY: 1, angle: 0, dragMode: null, startPt: null, startState: null },
+    transform: { active: false, layerId: null, origCanvas: null, cx: 0, cy: 0, w: 0, h: 0, scaleX: 1, scaleY: 1, angle: 0, dragMode: null, startPt: null, startState: null, snappedAngleDeg: null },
     crop: { active: false, rect: null, startPt: null },
     cloneSource: null,
     cloneOffset: null,
@@ -798,7 +799,7 @@
       displayCtx.save();
       displayCtx.globalAlpha = layer.opacity;
       displayCtx.globalCompositeOperation = layer.blendMode || 'source-over';
-      if (state.transform.active && layer.id === state.activeLayerId && state.transform.origCanvas) {
+      if (state.transform.active && layer.id === state.transform.layerId && state.transform.origCanvas) {
         const t = state.transform;
         displayCtx.translate(t.cx, t.cy);
         displayCtx.rotate(t.angle);
@@ -906,7 +907,7 @@
       metaEl.textContent = `${Math.round(layer.opacity * 100)}%`;
       info.append(nameEl, metaEl);
       item.append(visBtn, thumb, info);
-      item.addEventListener('click', () => { state.activeLayerId = layer.id; syncLayerControls(); renderLayersUI(); });
+      item.addEventListener('click', () => { if (state.transform.active && state.transform.layerId !== layer.id) applyFreeTransform(); state.activeLayerId = layer.id; syncLayerControls(); renderLayersUI(); });
       list.appendChild(item);
     }
     syncLayerControls();
@@ -922,6 +923,7 @@
   }
 
   function addLayer(name = null) {
+    if (state.transform.active) applyFreeTransform();
     const layer = createLayerObject(name || `Слой ${state.layers.length + 1}`, state.project.width, state.project.height);
     const activeIdx = state.layers.findIndex((l) => l.id === state.activeLayerId);
     state.layers.splice(activeIdx >= 0 ? activeIdx + 1 : state.layers.length, 0, layer);
@@ -931,6 +933,7 @@
   }
 
   function duplicateActiveLayer() {
+    if (state.transform.active) applyFreeTransform();
     const active = getActiveLayer(); if (!active) return;
     const copy = createLayerObject(active.name + ' копия', state.project.width, state.project.height);
     copy.opacity = active.opacity; copy.blendMode = active.blendMode; copy.visible = active.visible;
@@ -941,6 +944,7 @@
   }
 
   function deleteActiveLayer() {
+    if (state.transform.active) applyFreeTransform();
     if (state.layers.length <= 1) { showToast('Нельзя удалить единственный слой', true); return; }
     const idx = state.layers.findIndex((l) => l.id === state.activeLayerId);
     state.layers.splice(idx, 1);
@@ -958,6 +962,7 @@
   }
 
   function mergeLayerDown() {
+    if (state.transform.active) applyFreeTransform();
     const idx = state.layers.findIndex((l) => l.id === state.activeLayerId);
     if (idx <= 0) { showToast('Нет нижнего слоя', true); return; }
     const top = state.layers[idx], bottom = state.layers[idx - 1];
@@ -968,6 +973,7 @@
   }
 
   function flattenAllLayers() {
+    if (state.transform.active) applyFreeTransform();
     const merged = createLayerObject('Фон', state.project.width, state.project.height);
     for (const l of state.layers) {
       if (!l.visible) continue;
@@ -1231,35 +1237,37 @@
     copy.getContext('2d').drawImage(active.canvas, 0, 0);
     const cx = (active.x || 0) + active.canvas.width / 2;
     const cy = (active.y || 0) + active.canvas.height / 2;
-    state.transform = { active: true, origCanvas: copy, cx, cy, w: active.canvas.width, h: active.canvas.height, scaleX: initialScale, scaleY: initialScale, angle: 0, dragMode: null, startPt: null, startState: null };
+    state.transform = { active: true, layerId: active.id, origCanvas: copy, cx, cy, w: active.canvas.width, h: active.canvas.height, scaleX: initialScale, scaleY: initialScale, angle: 0, dragMode: null, startPt: null, startState: null, snappedAngleDeg: null };
     updateOptionsBar(); drawTransformOverlay(); scheduleComposite();
   }
 
   function applyFreeTransform() {
     if (!state.transform.active) return;
-    const active = getActiveLayer(), t = state.transform;
+    const t = state.transform;
+    const target = state.layers.find(l => l.id === t.layerId) || getActiveLayer();
+    if (!target || !t.origCanvas) { cancelFreeTransform(); return; }
     const sw = t.w * Math.abs(t.scaleX), sh = t.h * Math.abs(t.scaleY);
     const cos = Math.abs(Math.cos(t.angle)), sin = Math.abs(Math.sin(t.angle));
     const newW = Math.max(1, Math.ceil(sw * cos + sh * sin));
     const newH = Math.max(1, Math.ceil(sw * sin + sh * cos));
-    active.canvas.width = newW;
-    active.canvas.height = newH;
-    active.x = Math.round(t.cx - newW / 2);
-    active.y = Math.round(t.cy - newH / 2);
-    active.ctx.clearRect(0, 0, newW, newH);
-    active.ctx.save();
-    active.ctx.translate(newW / 2, newH / 2);
-    active.ctx.rotate(t.angle);
-    active.ctx.scale(t.scaleX, t.scaleY);
-    active.ctx.drawImage(t.origCanvas, -t.w / 2, -t.h / 2);
-    active.ctx.restore();
-    state.transform.active = false; state.transform.origCanvas = null;
+    target.canvas.width = newW;
+    target.canvas.height = newH;
+    target.x = Math.round(t.cx - newW / 2);
+    target.y = Math.round(t.cy - newH / 2);
+    target.ctx.clearRect(0, 0, newW, newH);
+    target.ctx.save();
+    target.ctx.translate(newW / 2, newH / 2);
+    target.ctx.rotate(t.angle);
+    target.ctx.scale(t.scaleX, t.scaleY);
+    target.ctx.drawImage(t.origCanvas, -t.w / 2, -t.h / 2);
+    target.ctx.restore();
+    state.transform.active = false; state.transform.layerId = null; state.transform.origCanvas = null; state.transform.snappedAngleDeg = null;
     overlayCtx.clearRect(0, 0, state.project.width, state.project.height); drawSymmetryOverlay();
     updateOptionsBar(); pushHistory('Трансформация'); renderLayersUI(); scheduleComposite(); markDirty();
   }
 
   function cancelFreeTransform() {
-    state.transform.active = false; state.transform.origCanvas = null;
+    state.transform.active = false; state.transform.layerId = null; state.transform.origCanvas = null; state.transform.snappedAngleDeg = null;
     overlayCtx.clearRect(0, 0, state.project.width, state.project.height); drawSymmetryOverlay();
     updateOptionsBar(); scheduleComposite();
   }
@@ -1271,10 +1279,68 @@
     return { tl: map(-hw, -hh), tr: map(hw, -hh), br: map(hw, hh), bl: map(-hw, hh), rot: map(0, -hh - 28 / state.view.zoom) };
   }
 
-  function drawTransformOverlay() {
-    overlayCtx.clearRect(0, 0, state.project.width, state.project.height);
-    const h = getTransformHandles(), r = 6 / state.view.zoom;
-    overlayCtx.save(); overlayCtx.strokeStyle = '#7c5cff'; overlayCtx.lineWidth = 1.5 / state.view.zoom;
+  function drawTransformOverlay(guideX = null, guideY = null) {
+    const pw = state.project.width, ph = state.project.height;
+    overlayCtx.clearRect(0, 0, pw, ph);
+    const t = state.transform, h = getTransformHandles(), z = state.view.zoom, r = 6 / z;
+    overlayCtx.save();
+
+    // Smart alignment guides while moving
+    if (guideX !== null || guideY !== null) {
+      overlayCtx.strokeStyle = '#ff3b8b';
+      overlayCtx.lineWidth = Math.max(1, 1.5 / z);
+      overlayCtx.setLineDash([6 / z, 4 / z]);
+      if (guideX !== null) { overlayCtx.beginPath(); overlayCtx.moveTo(guideX, 0); overlayCtx.lineTo(guideX, ph); overlayCtx.stroke(); }
+      if (guideY !== null) { overlayCtx.beginPath(); overlayCtx.moveTo(0, guideY); overlayCtx.lineTo(pw, guideY); overlayCtx.stroke(); }
+      overlayCtx.setLineDash([]);
+    }
+
+    // Center crosshair & rotation alignment axis guide
+    const cross = 8 / z;
+    overlayCtx.strokeStyle = 'rgba(16, 185, 129, 0.85)';
+    overlayCtx.lineWidth = 1.2 / z;
+    overlayCtx.beginPath();
+    overlayCtx.moveTo(t.cx - cross, t.cy); overlayCtx.lineTo(t.cx + cross, t.cy);
+    overlayCtx.moveTo(t.cx, t.cy - cross); overlayCtx.lineTo(t.cx, t.cy + cross);
+    overlayCtx.stroke();
+
+    if (t.dragMode === 'rotate' || Math.abs(t.angle) > 0.001) {
+      const R = Math.hypot(pw, ph);
+      const isSnapped = t.snappedAngleDeg !== null;
+      // Reference 0-degree horizontal & vertical axis through center
+      overlayCtx.strokeStyle = 'rgba(255, 255, 255, 0.22)';
+      overlayCtx.lineWidth = 1 / z;
+      overlayCtx.setLineDash([4 / z, 4 / z]);
+      overlayCtx.beginPath(); overlayCtx.moveTo(t.cx - R, t.cy); overlayCtx.lineTo(t.cx + R, t.cy); overlayCtx.stroke();
+      overlayCtx.beginPath(); overlayCtx.moveTo(t.cx, t.cy - R); overlayCtx.lineTo(t.cx, t.cy + R); overlayCtx.stroke();
+
+      // Current rotation axis guide line through object center
+      const ax = t.angle - Math.PI / 2;
+      overlayCtx.strokeStyle = isSnapped ? '#10b981' : 'rgba(124, 92, 255, 0.85)';
+      overlayCtx.lineWidth = (isSnapped ? 1.8 : 1.2) / z;
+      overlayCtx.setLineDash(isSnapped ? [] : [6 / z, 4 / z]);
+      overlayCtx.beginPath();
+      overlayCtx.moveTo(t.cx - Math.cos(ax) * R, t.cy - Math.sin(ax) * R);
+      overlayCtx.lineTo(t.cx + Math.cos(ax) * R, t.cy + Math.sin(ax) * R);
+      overlayCtx.stroke();
+      overlayCtx.setLineDash([]);
+
+      // Angle badge next to rotation handle
+      const deg = Math.round(((t.angle * 180) / Math.PI) * 10) / 10;
+      const label = `${deg}°`;
+      const fontPx = Math.max(10, Math.round(12 / z));
+      overlayCtx.font = `600 ${fontPx}px system-ui, sans-serif`;
+      const tw = overlayCtx.measureText(label).width + 10 / z;
+      const th = fontPx + 6 / z;
+      const bx = h.rot.x + 12 / z, by = h.rot.y - th / 2;
+      overlayCtx.fillStyle = isSnapped ? 'rgba(16, 185, 129, 0.92)' : 'rgba(15, 15, 20, 0.88)';
+      overlayCtx.fillRect(bx, by, tw, th);
+      overlayCtx.fillStyle = '#fff';
+      overlayCtx.textBaseline = 'middle';
+      overlayCtx.fillText(label, bx + 5 / z, by + th / 2);
+    }
+
+    overlayCtx.strokeStyle = '#7c5cff'; overlayCtx.lineWidth = 1.5 / z;
     overlayCtx.beginPath(); overlayCtx.moveTo(h.tl.x, h.tl.y); overlayCtx.lineTo(h.tr.x, h.tr.y); overlayCtx.lineTo(h.br.x, h.br.y); overlayCtx.lineTo(h.bl.x, h.bl.y); overlayCtx.closePath(); overlayCtx.stroke();
     overlayCtx.beginPath(); overlayCtx.moveTo((h.tl.x + h.tr.x) / 2, (h.tl.y + h.tr.y) / 2); overlayCtx.lineTo(h.rot.x, h.rot.y); overlayCtx.stroke();
     for (const key of ['tl', 'tr', 'br', 'bl', 'rot']) {
@@ -1314,7 +1380,7 @@
     const aj = opts.angleJitter || 0;
     const roundness = opts.roundness ?? 1;
     if (sj > 0) radius *= (1 - (Math.random() * sj) / 100);
-    if (radius < 0.35) radius = 0.35;
+    if (radius < 0.05) radius = 0.05;
 
     let dx = x, dy = y;
     if (scatter > 0) {
@@ -1567,9 +1633,9 @@
   function stampSegment(ctx, p0, p1, pressure, overrideColor = null, keepRemainder = false) {
     const b = state.brush;
     const isPencil = state.tool === 'pencil';
-    const effSize = (b.pressureSize && !isPencil) ? Math.max(1, b.size * (0.15 + 0.85 * pressure)) : b.size;
+    const effSize = (b.pressureSize && !isPencil) ? Math.max(0.1, b.size * (0.15 + 0.85 * pressure)) : Math.max(0.1, b.size);
     const radius = effSize / 2;
-    const spacingPx = Math.max(1, effSize * ((isPencil ? 5 : b.spacing) / 100));
+    const spacingPx = Math.max(0.2, effSize * ((isPencil ? 5 : b.spacing) / 100));
     const dabAlpha = (b.pressureOpacity && !isPencil) ? clamp(0.1 + 0.9 * pressure, 0.05, 1) : 1;
     const color = overrideColor || (state.tool === 'eraser' ? '#000000' : state.fgColor);
     const shape = isPencil ? 'round' : b.shape;
@@ -1933,6 +1999,7 @@
     }
 
     const active = getActiveLayer(); if (!active) return;
+    if (['brush', 'pencil', 'mixerBrush'].includes(state.tool) && (state.recentColors[0] !== state.fgColor)) pushRecentColor(state.fgColor);
     isDrawingStroke = true; distRemainder = 0; lastPt = pt; smoothPt = pt;
 
     if (state.tool === 'clone') {
@@ -1980,9 +2047,24 @@
         const rawCx = st.cx + (pt.x - t.startPt.x), rawCy = st.cy + (pt.y - t.startPt.y);
         const snap = computeSmartSnap(rawCx - bw / 2, rawCy - bh / 2, bw, bh);
         t.cx = snap.x + bw / 2; t.cy = snap.y + bh / 2;
-        drawTransformOverlay(); drawSmartGuides(snap.guideX, snap.guideY, false); scheduleComposite(); return;
+        drawTransformOverlay(snap.guideX, snap.guideY); scheduleComposite(); return;
       }
-      else if (t.dragMode === 'rotate') { t.angle = Math.atan2(pt.y - t.cy, pt.x - t.cx) + Math.PI / 2; }
+      else if (t.dragMode === 'rotate') {
+        let ang = Math.atan2(pt.y - t.cy, pt.x - t.cx) + Math.PI / 2;
+        let deg = (ang * 180) / Math.PI;
+        while (deg > 180) deg -= 360;
+        while (deg < -180) deg += 360;
+        if (e.shiftKey) {
+          deg = Math.round(deg / 15) * 15;
+          t.snappedAngleDeg = deg;
+        } else {
+          const targets = [-180, -135, -90, -45, 0, 45, 90, 135, 180];
+          const nearest = targets.find(tg => Math.abs(deg - tg) <= 3.5);
+          if (nearest !== undefined) { deg = nearest; t.snappedAngleDeg = nearest; }
+          else { t.snappedAngleDeg = null; }
+        }
+        t.angle = (deg * Math.PI) / 180;
+      }
       else if (t.dragMode === 'scale') {
         const ratio = Math.max(10, Math.hypot(pt.x - t.cx, pt.y - t.cy)) / Math.max(10, Math.hypot(t.startPt.x - t.cx, t.startPt.y - t.cy));
         t.scaleX = st.scaleX * ratio; t.scaleY = st.scaleY * ratio;
@@ -2180,11 +2262,39 @@
     $('hueThumb').style.left = ((state.hsv.h / 360) * 100) + '%';
   }
 
-  function setForegroundColor(hex, updateHsv = true) {
+  function renderRecentColors() {
+    const grid = $('recentSwatches');
+    if (!grid) return;
+    grid.innerHTML = '';
+    const list = state.recentColors || [];
+    if (!list.length) {
+      grid.innerHTML = '<span style="font-size:10px;color:var(--text-dim);">Пока пусто</span>';
+      return;
+    }
+    for (const c of list) {
+      const btn = document.createElement('button');
+      btn.className = 'q-swatch';
+      btn.style.background = c;
+      btn.title = c;
+      btn.addEventListener('click', () => setForegroundColor(c, true, true));
+      grid.appendChild(btn);
+    }
+  }
+
+  function pushRecentColor(hex) {
+    if (!hex || !/^#[0-9A-Fa-f]{6}$/.test(hex)) return;
+    const upper = hex.toUpperCase();
+    state.recentColors = [upper, ...(state.recentColors || []).filter(c => c !== upper)].slice(0, 10);
+    Storage.setSetting('recentColors', state.recentColors);
+    renderRecentColors();
+  }
+
+  function setForegroundColor(hex, updateHsv = true, recordRecent = false) {
     state.fgColor = hex.toUpperCase();
     if (updateHsv) { const { r, g, b } = hexToRgb(state.fgColor); state.hsv = rgbToHsv(r, g, b); }
     $('miniFg').style.background = state.fgColor; $('colorPreviewChip').style.background = state.fgColor; $('hexInput').value = state.fgColor;
     drawSVBox();
+    if (recordRecent) pushRecentColor(state.fgColor);
   }
 
   function initColorPicker() {
@@ -2202,17 +2312,18 @@
     let dSV = false, dHue = false;
     svBox.addEventListener('pointerdown', (e) => { dSV = true; svBox.setPointerCapture(e.pointerId); pickSV(e); });
     svBox.addEventListener('pointermove', (e) => { if (dSV) pickSV(e); });
-    svBox.addEventListener('pointerup', () => { dSV = false; });
+    svBox.addEventListener('pointerup', () => { if (dSV) pushRecentColor(state.fgColor); dSV = false; });
     hueSlider.addEventListener('pointerdown', (e) => { dHue = true; hueSlider.setPointerCapture(e.pointerId); pickHue(e); });
     hueSlider.addEventListener('pointermove', (e) => { if (dHue) pickHue(e); });
-    hueSlider.addEventListener('pointerup', () => { dHue = false; });
-    $('hexInput').addEventListener('change', (e) => { if (/^#[0-9A-Fa-f]{6}$/.test(e.target.value.trim())) setForegroundColor(e.target.value.trim()); });
+    hueSlider.addEventListener('pointerup', () => { if (dHue) pushRecentColor(state.fgColor); dHue = false; });
+    $('hexInput').addEventListener('change', (e) => { if (/^#[0-9A-Fa-f]{6}$/.test(e.target.value.trim())) setForegroundColor(e.target.value.trim(), true, true); });
     const swGrid = $('quickSwatches');
     for (const c of QUICK_SWATCHES) {
       const btn = document.createElement('button'); btn.className = 'q-swatch'; btn.style.background = c;
-      btn.addEventListener('click', () => setForegroundColor(c)); swGrid.appendChild(btn);
+      btn.addEventListener('click', () => setForegroundColor(c, true, true)); swGrid.appendChild(btn);
     }
     setForegroundColor(state.fgColor);
+    renderRecentColors();
   }
 
   function selectBrushPreset(presetId) {
@@ -2229,7 +2340,7 @@
     state.brush.followDirection = !!p.followDirection;
     if (p.size) state.brush.size = p.size;
 
-    $('optSize').value = state.brush.size; $('optSizeVal').textContent = state.brush.size + 'px';
+    $('optSize').value = state.brush.size; if ($('optSizeNum')) $('optSizeNum').value = state.brush.size; $('optSizeVal').textContent = state.brush.size + 'px';
     $('optHardness').value = state.brush.hardness; $('optHardnessVal').textContent = state.brush.hardness + '%';
     $('rngSpacing').value = state.brush.spacing; $('valSpacing').textContent = state.brush.spacing + '%';
     $('rngScatter').value = state.brush.scatter; $('valScatter').textContent = state.brush.scatter + '%';
@@ -2240,6 +2351,38 @@
 
     renderBrushPresets();
     updateCursorAppearance();
+  }
+
+  function getBrushCategoryIcon(cat, name) {
+    const s = (cat + ' ' + name).toLowerCase();
+    if (s.includes('карандаш') || s.includes('графит')) {
+      return '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/><path d="m15 5 4 4"/></svg>';
+    }
+    if (s.includes('уголь') || s.includes('пастель') || s.includes('мел')) {
+      return '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="6" y="4" width="12" height="16" rx="2" transform="rotate(-25 12 12)"/><path d="M9 19l6-3" stroke-dasharray="2 2"/></svg>';
+    }
+    if (s.includes('тушь') || s.includes('каллиграф') || s.includes('ручк') || s.includes('лайнер')) {
+      return '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 19l7-7 3 3-7 7-3-3z"/><path d="M18 13l-1.5-7.5L2 2l3.5 14.5L13 18l5-5z"/><circle cx="11" cy="11" r="1.5" fill="currentColor"/></svg>';
+    }
+    if (s.includes('маркер') || s.includes('скетч') || s.includes('фломастер')) {
+      return '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M7 21h10"/><path d="M10 17l-2-2 9-9 4 4-9 9-2-2Z"/><path d="M6 17l2 2"/></svg>';
+    }
+    if (s.includes('акварел') || s.includes('размыт')) {
+      return '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 2.69l5.66 5.66a8 8 0 1 1-11.31 0z"/></svg>';
+    }
+    if (s.includes('аэрограф') || s.includes('дымк') || s.includes('спрей')) {
+      return '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="2" fill="currentColor"/><circle cx="7" cy="8" r="1" fill="currentColor"/><circle cx="17" cy="9" r="1" fill="currentColor"/><circle cx="16" cy="16" r="1" fill="currentColor"/><circle cx="8" cy="16" r="1" fill="currentColor"/><circle cx="12" cy="6" r="1" fill="currentColor"/></svg>';
+    }
+    if (s.includes('масло') || s.includes('акрил')) {
+      return '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M9.06 11.9l8.07-8.06a2.85 2.85 0 1 1 4.03 4.03l-8.06 8.08"/><path d="M7.07 14.94c-1.66 0-3 1.35-3 3.02 0 1.33-2.5 1.52-2 2.02 1.08 1.1 2.49 2.02 4 2.02 2.2 0 4-1.8 4-4.04a3.01 3.01 0 0 0-3-3.02z"/></svg>';
+    }
+    if (s.includes('текстур') || s.includes('шум') || s.includes('гранж')) {
+      return '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="4" y="4" width="16" height="16" rx="2" stroke-dasharray="3 2"/><path d="M8 9h2M14 9h2M9 15h6"/></svg>';
+    }
+    if (s.includes('эффект') || s.includes('брызг') || s.includes('природ')) {
+      return '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 3l1.9 5.8H20l-4.9 3.6 1.9 5.8L12 14.6l-5 3.6 1.9-5.8L4 8.8h6.1Z"/></svg>';
+    }
+    return '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="6"/></svg>';
   }
 
   function populateBrushCategories() {
@@ -2276,8 +2419,12 @@
         });
       }
 
+      const iconWrap = document.createElement('span');
+      iconWrap.className = 'brush-cat-icon';
+      iconWrap.title = b.cat || 'Кисть';
+      iconWrap.innerHTML = getBrushCategoryIcon(b.cat || '', b.name || '');
       const name = document.createElement('span'); name.className = 'brush-preset-name'; name.textContent = b.name;
-      item.append(sc, name);
+      item.append(iconWrap, sc, name);
       item.addEventListener('click', () => {
         selectBrushPreset(b.id);
         if (!['brush', 'eraser', 'mixerBrush'].includes(state.tool)) setTool('brush');
@@ -2327,7 +2474,48 @@
     pushHistory('Размер холста'); renderLayersUI(); zoomToFit(); scheduleComposite(); markDirty();
   }
 
+  function rotateAllLayers(deg) {
+    if (state.transform.active) applyFreeTransform();
+    const oldW = state.project.width, oldH = state.project.height;
+    const rad = (deg * Math.PI) / 180;
+    const swap = Math.abs(deg) === 90 || Math.abs(deg) === 270;
+    const newW = swap ? oldH : oldW;
+    const newH = swap ? oldW : oldH;
+    const ocx = oldW / 2, ocy = oldH / 2, ncx = newW / 2, ncy = newH / 2;
+    const cos = Math.cos(rad), sin = Math.sin(rad);
+
+    for (const layer of state.layers) {
+      const lw = layer.canvas.width, lh = layer.canvas.height;
+      const rw = swap ? lh : lw, rh = swap ? lw : lh;
+      const tmp = document.createElement('canvas'); tmp.width = rw; tmp.height = rh;
+      const tctx = tmp.getContext('2d');
+      tctx.save();
+      tctx.translate(rw / 2, rh / 2);
+      tctx.rotate(rad);
+      tctx.drawImage(layer.canvas, -lw / 2, -lh / 2);
+      tctx.restore();
+
+      const lcx = (layer.x || 0) + lw / 2 - ocx;
+      const lcy = (layer.y || 0) + lh / 2 - ocy;
+      const nlcx = ncx + lcx * cos - lcy * sin;
+      const nlcy = ncy + lcx * sin + lcy * cos;
+
+      layer.canvas = tmp;
+      layer.ctx = tctx;
+      layer.x = Math.round(nlcx - rw / 2);
+      layer.y = Math.round(nlcy - rh / 2);
+    }
+    setCanvasDimensions(newW, newH);
+    clearSelection();
+    pushHistory(`Поворот ${deg}°`);
+    renderLayersUI();
+    zoomToFit();
+    scheduleComposite();
+    markDirty();
+  }
+
   function flipAllLayers(horizontal) {
+    if (state.transform.active) applyFreeTransform();
     const w = state.project.width, h = state.project.height;
     for (const layer of state.layers) {
       const tmp = document.createElement('canvas'); tmp.width = w; tmp.height = h;
@@ -2714,11 +2902,12 @@
     clearLayer: () => clearSelectedPixels(), deselect: () => clearSelection(), invertSelection: () => invertSelection(),
     resizeCanvas: () => { $('resizeW').value = state.project.width; $('resizeH').value = state.project.height; $('resizeDpi').value = state.project.dpi; openModal('modalResize'); },
     flipCanvasH: () => flipAllLayers(true), flipCanvasV: () => flipAllLayers(false),
+    rotateCanvasCW: () => rotateAllLayers(90), rotateCanvasCCW: () => rotateAllLayers(-90), rotateCanvas180: () => rotateAllLayers(180),
     addLayer: () => addLayer(), duplicateLayer: () => duplicateActiveLayer(),
     mergeDown: () => mergeLayerDown(), flattenAll: () => flattenAllLayers(),
     exportActiveLayer: () => exportActiveLayerPng(), deleteLayer: () => deleteActiveLayer(),
-    brushLarger: () => { state.brush.size = clamp(state.brush.size + 4, 1, 300); $('optSize').value = state.brush.size; $('optSizeVal').textContent = state.brush.size + 'px'; updateCursorAppearance(); },
-    brushSmaller: () => { state.brush.size = clamp(state.brush.size - 4, 1, 300); $('optSize').value = state.brush.size; $('optSizeVal').textContent = state.brush.size + 'px'; updateCursorAppearance(); },
+    brushLarger: () => { const step = state.brush.size < 1 ? 0.1 : state.brush.size < 5 ? 0.5 : 4; setBrushSize(state.brush.size + step); },
+    brushSmaller: () => { const step = state.brush.size <= 1 ? 0.1 : state.brush.size <= 5 ? 0.5 : 4; setBrushSize(state.brush.size - step); },
     zoomIn: () => zoomAt(1.25), zoomOut: () => zoomAt(0.8), zoomFit: () => zoomToFit(),
     zoom100: () => { state.view.zoom = 1; applyViewportTransform(); },
     swapColors: () => { const t = state.fgColor; setForegroundColor(state.bgColor); state.bgColor = t; $('miniBg').style.background = state.bgColor; },
@@ -2880,7 +3069,16 @@
     });
 
     // Options bar & brush dynamics
-    $('optSize').addEventListener('input', (e) => { state.brush.size = parseInt(e.target.value, 10); $('optSizeVal').textContent = state.brush.size + 'px'; updateCursorAppearance(); });
+    function setBrushSize(val) {
+      const v = clamp(Math.round((parseFloat(val) || 0.1) * 10) / 10, 0.1, 300);
+      state.brush.size = v;
+      if ($('optSize')) $('optSize').value = v;
+      if ($('optSizeNum')) $('optSizeNum').value = v;
+      if ($('optSizeVal')) $('optSizeVal').textContent = v + 'px';
+      updateCursorAppearance();
+    }
+    $('optSize').addEventListener('input', (e) => setBrushSize(e.target.value));
+    $('optSizeNum')?.addEventListener('input', (e) => setBrushSize(e.target.value));
     $('optOpacity').addEventListener('input', (e) => { state.brush.opacity = parseInt(e.target.value, 10); $('optOpacityVal').textContent = state.brush.opacity + '%'; });
     $('optHardness').addEventListener('input', (e) => { state.brush.hardness = parseInt(e.target.value, 10); $('optHardnessVal').textContent = state.brush.hardness + '%'; });
     $('optSmoothing').addEventListener('input', (e) => { state.brush.smoothing = parseInt(e.target.value, 10); $('optSmoothingVal').textContent = state.brush.smoothing + '%'; });
@@ -3130,6 +3328,8 @@
     await Storage.init();
     const savedShortcuts = await Storage.getSetting('shortcuts');
     if (savedShortcuts) state.shortcuts = { ...DEFAULT_SHORTCUTS, ...savedShortcuts };
+    const savedRecent = await Storage.getSetting('recentColors');
+    if (Array.isArray(savedRecent)) state.recentColors = savedRecent.slice(0, 10);
     const savedBrushes = await Storage.getSetting('customBrushes');
     if (Array.isArray(savedBrushes) && savedBrushes.length >= DEFAULT_BRUSHES.length) state.customBrushes = savedBrushes;
 
@@ -3263,10 +3463,12 @@
         row.innerHTML = `
           <div class="font-item-main">
             <span class="font-item-name" style="font-family:${stack};">${name}</span>
+            <span class="font-item-preview" style="font-family:${stack};">Аа Бб · Hello 123</span>
             <span class="font-item-cat">${cat}${CYRILLIC_FONTS.has(name) ? ' · Все языки' : ''}</span>
           </div>
           <button type="button" class="font-fav-btn ${favFonts.has(name) ? 'fav' : ''}" title="В избранное">★</button>
         `;
+        row.addEventListener('mouseenter', () => loadGoogleFont(name));
         row.addEventListener('click', (e) => {
           if (e.target.closest('.font-fav-btn')) {
             if (favFonts.has(name)) favFonts.delete(name); else favFonts.add(name);
@@ -3292,7 +3494,8 @@
             const row = document.createElement('div');
             row.className = 'font-item' + (name === currentFont ? ' active' : '');
             const stack = fontStackFor(name, cat);
-            row.innerHTML = `<div class="font-item-main"><span class="font-item-name" style="font-family:${stack};">${name}</span><span class="font-item-cat">${cat}${CYRILLIC_FONTS.has(name) ? ' · Все языки' : ''}</span></div><button type="button" class="font-fav-btn ${favFonts.has(name) ? 'fav' : ''}">★</button>`;
+            row.innerHTML = `<div class="font-item-main"><span class="font-item-name" style="font-family:${stack};">${name}</span><span class="font-item-preview" style="font-family:${stack};">Аа Бб · Hello 123</span><span class="font-item-cat">${cat}${CYRILLIC_FONTS.has(name) ? ' · Все языки' : ''}</span></div><button type="button" class="font-fav-btn ${favFonts.has(name) ? 'fav' : ''}">★</button>`;
+            row.addEventListener('mouseenter', () => loadGoogleFont(name));
             row.addEventListener('click', (e) => {
               if (e.target.closest('.font-fav-btn')) {
                 if (favFonts.has(name)) favFonts.delete(name); else favFonts.add(name);
