@@ -1613,3 +1613,201 @@ input[type="range"]::-webkit-slider-thumb {
   text-overflow: ellipsis;
   margin-top: 2px;
 }
+
+/* Numeric Parameter Inputs & Layer Folders / Multi-Select / Drag-and-Drop */
+.opt-num, .param-num {
+  width: 50px;
+  font-family: var(--mono);
+  font-size: 11px;
+  padding: 2px 4px;
+  background: var(--bg-void);
+  color: var(--text-main);
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  text-align: right;
+  -moz-appearance: textfield;
+}
+.opt-num:focus, .param-num:focus {
+  border-color: var(--purple);
+  outline: none;
+}
+.param-unit {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  color: var(--text-muted);
+  margin-left: 2px;
+}
+.control-label-val {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.layer-item {
+  position: relative;
+  user-select: none;
+}
+.layer-item.selected {
+  background: rgba(124, 92, 255, 0.14);
+  border-color: rgba(124, 92, 255, 0.55);
+}
+.layer-item.active {
+  border-color: var(--purple);
+  background: var(--purple-soft);
+}
+.layer-item.is-folder {
+  background: rgba(124, 92, 255, 0.08);
+}
+.layer-item.dragging {
+  opacity: 0.45;
+}
+.layer-item.drop-above {
+  box-shadow: inset 0 2px 0 0 var(--green);
+}
+.layer-item.drop-below {
+  box-shadow: inset 0 -2px 0 0 var(--green);
+}
+.layer-item.drop-into {
+  outline: 1.5px dashed var(--green);
+  outline-offset: -1px;
+  background: var(--green-soft);
+}
+.layer-folder-toggle {
+  width: 18px;
+  height: 18px;
+  display: grid;
+  place-items: center;
+  color: var(--text-muted);
+  border-radius: 3px;
+  flex-shrink: 0;
+}
+.layer-folder-toggle:hover {
+  background: var(--bg-hover);
+  color: var(--text-main);
+}
+.layer-folder-ico {
+  width: 28px;
+  height: 24px;
+  display: grid;
+  place-items: center;
+  color: var(--purple);
+  background: rgba(124, 92, 255, 0.12);
+  border: 1px solid rgba(124, 92, 255, 0.3);
+  border-radius: 2px;
+  flex-shrink: 0;
+}
+
+/* Layer Rename Button */
+.layer-rename-btn {
+  width: 20px;
+  height: 20px;
+  display: grid;
+  place-items: center;
+  color: var(--text-dim);
+  border-radius: 3px;
+  flex-shrink: 0;
+  opacity: 0.55;
+}
+.layer-item:hover .layer-rename-btn,
+.layer-item.active .layer-rename-btn {
+  opacity: 1;
+}
+.layer-rename-btn:hover {
+  background: var(--bg-hover);
+  color: var(--purple);
+}
+
+/* Interactive Guide & Spotlight Tour */
+.guide-progress-bar {
+  height: 6px;
+  background: var(--bg-void);
+  border-radius: 3px;
+  overflow: hidden;
+  border: 1px solid var(--border);
+}
+.guide-progress-fill {
+  height: 100%;
+  width: 0%;
+  background: linear-gradient(90deg, var(--purple), var(--green));
+  transition: width 0.2s ease;
+}
+.guide-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.guide-tab-btn {
+  padding: 5px 9px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  font-size: 11px;
+  color: var(--text-muted);
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.guide-tab-btn:hover {
+  border-color: var(--purple);
+  color: var(--text-main);
+}
+.guide-tab-btn.active {
+  background: var(--purple-soft);
+  border-color: var(--purple);
+  color: #fff;
+}
+.guide-tab-btn.done {
+  border-color: rgba(16, 185, 129, 0.55);
+}
+.guide-card {
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.guide-practice-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  background: var(--bg-void);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+  padding: 8px;
+}
+.guide-practice-canvas {
+  width: 100%;
+  height: 150px;
+  background: #18181f;
+  border-radius: 3px;
+  cursor: crosshair;
+  touch-action: none;
+  display: block;
+}
+.tour-highlight {
+  position: relative;
+  z-index: 250 !important;
+  outline: 2px solid var(--green) !important;
+  box-shadow: 0 0 0 9999px rgba(6, 6, 10, 0.68), 0 0 24px rgba(16, 185, 129, 0.45) !important;
+}
+.tour-popover {
+  position: fixed;
+  bottom: 38px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: min(440px, calc(100vw - 32px));
+  background: var(--bg-panel);
+  border: 1px solid var(--green);
+  border-radius: 8px;
+  padding: 12px 14px;
+  box-shadow: 0 16px 44px rgba(0, 0, 0, 0.85);
+  z-index: 320;
+  display: none;
+  flex-direction: column;
+  gap: 8px;
+}
+.tour-popover.open {
+  display: flex;
+}
