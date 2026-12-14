@@ -143,8 +143,9 @@ button:disabled {
   width: 22px;
   height: 22px;
   border-radius: 5px;
-  background: #12121a;
-  border: 1px solid rgba(124,92,255,0.45);
+  background: transparent;
+  border: none;
+  overflow: hidden;
   display: grid;
   place-items: center;
   overflow: hidden;
