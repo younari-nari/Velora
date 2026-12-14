@@ -765,7 +765,7 @@
     symmetry: { mode: 'off', axes: 6, angle: 0, mirror: true, cx: 0.5, cy: 0.5 },
     history: [],
     historyIndex: -1,
-    maxHistory: 40,
+    maxHistory: 25,
     isDirty: false,
     autosaveTimer: null,
     needsComposite: false,
@@ -1364,46 +1364,343 @@
   }
 
   /* =========================================================
-     8. UNDO / REDO
+     7.5. DISK STORAGE (OPFS History + 1 Autosave + 3 Backups)
   ========================================================= */
+  const DiskCache = (() => {
+    let opfsRoot = null;
+    let opfsReady = false;
+    let userDirHandle = null;
+    let lastBackupAt = 0;
+    const BACKUP_INTERVAL_MS = 90000; // Rotate 3 backups every 90s or on manual Ctrl+S
+
+    async function ensureOpfs() {
+      if (opfsReady) return opfsRoot;
+      opfsReady = true;
+      try {
+        if (navigator.storage && typeof navigator.storage.getDirectory === 'function') {
+          opfsRoot = await navigator.storage.getDirectory();
+        }
+      } catch { opfsRoot = null; }
+      return opfsRoot;
+    }
+
+    async function getSubDir(root, parts) {
+      let cur = root;
+      for (const p of parts) cur = await cur.getDirectoryHandle(p, { create: true });
+      return cur;
+    }
+
+    async function writeFileToDir(dir, name, data) {
+      const fh = await dir.getFileHandle(name, { create: true });
+      const w = await fh.createWritable();
+      await w.write(data);
+      await w.close();
+    }
+
+    async function readFileFromDir(dir, name) {
+      try {
+        const fh = await dir.getFileHandle(name);
+        return await fh.getFile();
+      } catch { return null; }
+    }
+
+    async function writeHistBlob(key, blob) {
+      const root = await ensureOpfs();
+      if (!root || !blob) return false;
+      try {
+        const dir = await getSubDir(root, ['velora_hist']);
+        await writeFileToDir(dir, key + '.png', blob);
+        return true;
+      } catch { return false; }
+    }
+
+    async function readHistBlob(key) {
+      const root = await ensureOpfs();
+      if (!root || !key) return null;
+      try {
+        const dir = await getSubDir(root, ['velora_hist']);
+        return await readFileFromDir(dir, key + '.png');
+      } catch { return null; }
+    }
+
+    async function deleteHistBlob(key) {
+      const root = await ensureOpfs();
+      if (!root || !key) return;
+      try {
+        const dir = await getSubDir(root, ['velora_hist']);
+        await dir.removeEntry(key + '.png');
+      } catch {}
+    }
+
+    async function rotateAndWriteSaves(dir, basePrefix, jsonStr, forceBackup) {
+      const mainName = `${basePrefix}autosave.velora`;
+      const b1 = `${basePrefix}backup_1.velora`;
+      const b2 = `${basePrefix}backup_2.velora`;
+      const b3 = `${basePrefix}backup_3.velora`;
+
+      const now = Date.now();
+      const shouldRotate = forceBackup || (now - lastBackupAt >= BACKUP_INTERVAL_MS);
+      if (shouldRotate) {
+        const prevMain = await readFileFromDir(dir, mainName);
+        if (prevMain && prevMain.size > 20) {
+          const prevB2 = await readFileFromDir(dir, b2);
+          if (prevB2) await writeFileToDir(dir, b3, prevB2);
+          const prevB1 = await readFileFromDir(dir, b1);
+          if (prevB1) await writeFileToDir(dir, b2, prevB1);
+          await writeFileToDir(dir, b1, prevMain);
+          lastBackupAt = now;
+        }
+      }
+      await writeFileToDir(dir, mainName, jsonStr);
+    }
+
+    async function saveProjectFiles(projectId, projectName, dataObj, forceBackup = false) {
+      const jsonStr = JSON.stringify(dataObj);
+      const safeName = (projectName || 'project').replace(/[^\w\-\u0400-\u04FF]+/g, '_');
+
+      // 1. Always save 1 autosave + 3 rotating backups to OPFS disk
+      const root = await ensureOpfs();
+      if (root) {
+        try {
+          const dir = await getSubDir(root, ['velora_saves', projectId]);
+          await rotateAndWriteSaves(dir, '', jsonStr, forceBackup);
+        } catch {}
+      }
+
+      // 2. If user connected a real folder on Chromebook/Desktop, sync 1 autosave + 3 backups there too
+      if (userDirHandle) {
+        try {
+          const sub = await getSubDir(userDirHandle, [safeName]);
+          await rotateAndWriteSaves(sub, safeName + '_', jsonStr, forceBackup);
+        } catch {}
+      }
+    }
+
+    async function listBackups(projectId) {
+      const root = await ensureOpfs();
+      if (!root) return [];
+      const out = [];
+      try {
+        const dir = await getSubDir(root, ['velora_saves', projectId]);
+        const slots = [
+          { file: 'autosave.velora', label: 'Основное автосохранение' },
+          { file: 'backup_1.velora', label: 'Бэкап #1 (свежий)' },
+          { file: 'backup_2.velora', label: 'Бэкап #2' },
+          { file: 'backup_3.velora', label: 'Бэкап #3 (старый)' }
+        ];
+        for (const s of slots) {
+          const f = await readFileFromDir(dir, s.file);
+          if (f) out.push({ ...s, size: f.size, lastModified: f.lastModified, fileObj: f });
+        }
+      } catch {}
+      return out;
+    }
+
+    async function pickRealFolder() {
+      if (typeof window.showDirectoryPicker !== 'function') {
+        showToast('Выбор папки не поддерживается в этом окне; OPFS-диск уже работает автоматически', true);
+        return null;
+      }
+      try {
+        userDirHandle = await window.showDirectoryPicker({ mode: 'readwrite' });
+        if ($('diskFolderStatus')) $('diskFolderStatus').textContent = `OPFS-диск активен · Папка: ${userDirHandle.name}`;
+        showToast(`Папка «${userDirHandle.name}» подключена (1 авто + 3 бэкапа)`);
+        await saveCurrentProjectToDB(true, true);
+        return userDirHandle;
+      } catch (e) {
+        if (e.name !== 'AbortError') showToast('Не удалось подключить папку', true);
+        return null;
+      }
+    }
+
+    return {
+      ensureOpfs, writeHistBlob, readHistBlob, deleteHistBlob,
+      saveProjectFiles, listBackups, pickRealFolder,
+      getFolderName: () => userDirHandle?.name || null
+    };
+  })();
+
+  /* =========================================================
+     8. UNDO / REDO (CPU-RAM Blob History + GPU Wipe Recovery)
+  ========================================================= */
+  const _probeCanvas = document.createElement('canvas');
+  _probeCanvas.width = 16; _probeCanvas.height = 16;
+  const _probeCtx = _probeCanvas.getContext('2d', { willReadFrequently: true });
+  const lastKnownGoodBlobs = new Map(); // layerId -> { blob, width, height, hasContent }
+  let isRestoringHistory = false;
+
+  function canvasHasContent(canvas) {
+    if (!canvas || canvas.width < 1 || canvas.height < 1) return false;
+    try {
+      _probeCtx.clearRect(0, 0, 16, 16);
+      _probeCtx.drawImage(canvas, 0, 0, 16, 16);
+      const d = _probeCtx.getImageData(0, 0, 16, 16).data;
+      for (let i = 3; i < d.length; i += 4) {
+        if (d[i] > 0) return true;
+      }
+    } catch {}
+    return false;
+  }
+
+  function freeCanvasMemory(c) {
+    if (!c) return;
+    try { c.width = 0; c.height = 0; } catch {}
+  }
+
+  async function drawBlobToCtx(blob, ctx) {
+    if (!blob || !ctx) return;
+    if (typeof createImageBitmap === 'function') {
+      const bmp = await createImageBitmap(blob);
+      ctx.drawImage(bmp, 0, 0);
+      bmp.close?.();
+    } else {
+      const url = URL.createObjectURL(blob);
+      try {
+        const img = await loadImageFromUrl(url);
+        ctx.drawImage(img, 0, 0);
+      } finally {
+        URL.revokeObjectURL(url);
+      }
+    }
+  }
+
+  function encodeLayerToHistoryEntry(l, prevEntry, forceEncode) {
+    const base = {
+      id: l.id, name: l.name, type: l.type || 'layer', parentId: l.parentId || null, collapsed: !!l.collapsed,
+      visible: l.visible, opacity: l.opacity, blendMode: l.blendMode, x: l.x || 0, y: l.y || 0,
+      width: l.canvas.width, height: l.canvas.height, blob: null, _tempCanvas: null
+    };
+    if (base.type === 'folder') return base;
+
+    if (!forceEncode && prevEntry && prevEntry.blob && prevEntry.width === base.width && prevEntry.height === base.height) {
+      base.blob = prevEntry.blob;
+      return base;
+    }
+
+    // Keep temporary canvas only until async PNG Blob compression completes (~15ms), then free GPU backing store
+    const c = document.createElement('canvas');
+    c.width = l.canvas.width; c.height = l.canvas.height;
+    c.getContext('2d').drawImage(l.canvas, 0, 0);
+    base._tempCanvas = c;
+    const hasContent = canvasHasContent(l.canvas);
+
+    c.toBlob(async (blob) => {
+      if (blob) {
+        lastKnownGoodBlobs.set(l.id, { blob, width: base.width, height: base.height, hasContent });
+        const dKey = `${state.project.id}_${l.id}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+        const ok = await DiskCache.writeHistBlob(dKey, blob);
+        if (ok) { base.diskKey = dKey; base.blob = null; }
+        else { base.blob = blob; }
+      }
+      if (base._tempCanvas) {
+        freeCanvasMemory(base._tempCanvas);
+        base._tempCanvas = null;
+      }
+    }, 'image/png');
+
+    return base;
+  }
+
   function captureSnapshot(label = 'Действие') {
+    const prevSnap = state.history[state.historyIndex];
+    const prevMap = new Map((prevSnap?.layers || []).map((pl) => [pl.id, pl]));
+    const allChanged = ['Создан', 'Открыт', 'Открыто изображение', 'Размер холста', 'Кадрирование', 'Отразить', 'Сведение'].includes(label)
+      || label.startsWith('Поворот') || label.startsWith('Импорт');
+
     return {
       label, width: state.project.width, height: state.project.height,
       activeLayerId: state.activeLayerId, selectedLayerIds: [...(state.selectedLayerIds || [])],
       layers: state.layers.map((l) => {
-        const c = document.createElement('canvas'); c.width = l.canvas.width; c.height = l.canvas.height;
-        if (l.type !== 'folder') c.getContext('2d').drawImage(l.canvas, 0, 0);
-        return {
-          id: l.id, name: l.name, type: l.type || 'layer', parentId: l.parentId || null, collapsed: !!l.collapsed,
-          visible: l.visible, opacity: l.opacity, blendMode: l.blendMode, x: l.x || 0, y: l.y || 0, canvas: c
-        };
+        const prev = prevMap.get(l.id);
+        const force = allChanged || !prev || l.id === state.activeLayerId;
+        return encodeLayerToHistoryEntry(l, prev, force);
       })
     };
   }
 
   function pushHistory(label = 'Действие') {
-    if (state.historyIndex < state.history.length - 1) state.history = state.history.slice(0, state.historyIndex + 1);
+    if (state.historyIndex < state.history.length - 1) {
+      const dropped = state.history.slice(state.historyIndex + 1);
+      dropped.forEach((s) => s.layers?.forEach((sl) => { freeCanvasMemory(sl._tempCanvas); if (sl.diskKey) DiskCache.deleteHistBlob(sl.diskKey); }));
+      state.history = state.history.slice(0, state.historyIndex + 1);
+    }
     state.history.push(captureSnapshot(label));
-    if (state.history.length > state.maxHistory) state.history.shift();
+    if (state.history.length > state.maxHistory) {
+      const old = state.history.shift();
+      old?.layers?.forEach((sl) => { freeCanvasMemory(sl._tempCanvas); if (sl.diskKey) DiskCache.deleteHistBlob(sl.diskKey); });
+    }
     state.historyIndex = state.history.length - 1;
     updateHistoryStatus();
   }
 
-  function restoreSnapshot(snap) {
-    if (!snap) return;
-    if (snap.width !== state.project.width || snap.height !== state.project.height) setCanvasDimensions(snap.width, snap.height);
-    state.layers = snap.layers.map((l) => {
-      const c = document.createElement('canvas'); c.width = l.canvas.width; c.height = l.canvas.height;
-      const ctx = c.getContext('2d');
-      if (l.type !== 'folder') ctx.drawImage(l.canvas, 0, 0);
-      return {
-        id: l.id, name: l.name, type: l.type || 'layer', parentId: l.parentId || null, collapsed: !!l.collapsed,
-        visible: l.visible, opacity: l.opacity, blendMode: l.blendMode, x: l.x || 0, y: l.y || 0, canvas: c, ctx
-      };
-    });
-    state.activeLayerId = snap.activeLayerId;
-    state.selectedLayerIds = snap.selectedLayerIds ? [...snap.selectedLayerIds] : [snap.activeLayerId];
-    renderLayersUI(); scheduleComposite(); markDirty();
+  async function restoreSnapshot(snap) {
+    if (!snap || isRestoringHistory) return;
+    isRestoringHistory = true;
+    try {
+      const oldLayers = state.layers;
+      if (snap.width !== state.project.width || snap.height !== state.project.height) setCanvasDimensions(snap.width, snap.height);
+
+      const restored = [];
+      for (const l of snap.layers) {
+        const c = document.createElement('canvas');
+        c.width = l.width || (l.type === 'folder' ? 1 : state.project.width);
+        c.height = l.height || (l.type === 'folder' ? 1 : state.project.height);
+        const ctx = c.getContext('2d');
+        if (l.type !== 'folder') {
+          if (l._tempCanvas) ctx.drawImage(l._tempCanvas, 0, 0);
+          else if (l.blob) await drawBlobToCtx(l.blob, ctx);
+          else if (l.diskKey) {
+            const diskBlob = await DiskCache.readHistBlob(l.diskKey);
+            if (diskBlob) await drawBlobToCtx(diskBlob, ctx);
+          }
+        }
+        restored.push({
+          id: l.id, name: l.name, type: l.type || 'layer', parentId: l.parentId || null, collapsed: !!l.collapsed,
+          visible: l.visible, opacity: l.opacity, blendMode: l.blendMode, x: l.x || 0, y: l.y || 0, canvas: c, ctx
+        });
+      }
+      oldLayers.forEach((ol) => freeCanvasMemory(ol.canvas));
+      state.layers = restored;
+      state.activeLayerId = snap.activeLayerId;
+      state.selectedLayerIds = snap.selectedLayerIds ? [...snap.selectedLayerIds] : [snap.activeLayerId];
+      renderLayersUI(); scheduleComposite(); markDirty();
+    } finally {
+      isRestoringHistory = false;
+    }
+  }
+
+  let isRecoveringGpu = false;
+  async function checkAndRecoverGpuWipe() {
+    if (isRecoveringGpu || isRestoringHistory || !state.layers.length) return false;
+    const broken = [];
+    for (const l of state.layers) {
+      if (l.type === 'folder') continue;
+      const backup = lastKnownGoodBlobs.get(l.id);
+      if (backup && backup.hasContent && !canvasHasContent(l.canvas)) {
+        broken.push({ layer: l, backup });
+      }
+    }
+    if (!broken.length) return false;
+
+    isRecoveringGpu = true;
+    try {
+      for (const { layer, backup } of broken) {
+        const fresh = document.createElement('canvas');
+        fresh.width = backup.width || state.project.width;
+        fresh.height = backup.height || state.project.height;
+        const fctx = fresh.getContext('2d');
+        await drawBlobToCtx(backup.blob, fctx);
+        freeCanvasMemory(layer.canvas);
+        layer.canvas = fresh;
+        layer.ctx = fctx;
+      }
+      renderLayersUI();
+      scheduleComposite();
+      showToast(`Восстановлено слоёв после сброса GPU-памяти: ${broken.length}`);
+      return true;
+    } finally {
+      isRecoveringGpu = false;
+    }
   }
 
   function undo() { if (state.historyIndex > 0) { state.historyIndex--; restoreSnapshot(state.history[state.historyIndex]); updateHistoryStatus(); } }
@@ -2844,7 +3141,7 @@
     state.activeLayerId = firstLayer.id;
     state.selectedLayerIds = [firstLayer.id];
     state.layerSelectionAnchorId = firstLayer.id;
-    clearSelection(); state.history = []; state.historyIndex = -1;
+    lastKnownGoodBlobs.clear(); clearSelection(); state.history = []; state.historyIndex = -1;
     pushHistory('Создан'); renderLayersUI(); zoomToFit(); scheduleComposite(); saveCurrentProjectToDB(true);
   }
 
@@ -2938,12 +3235,14 @@
     };
   }
 
-  async function saveCurrentProjectToDB(silent = false) {
+  async function saveCurrentProjectToDB(silent = false, forceBackup = false) {
+    await checkAndRecoverGpuWipe();
     $('saveBadge').classList.add('saving'); $('saveStatusText').textContent = 'Сохранение...';
     const data = serializeProjectObj();
     await Storage.saveProject(data); await Storage.setSetting('lastProjectId', data.id);
+    await DiskCache.saveProjectFiles(data.id, data.name, data, !silent || forceBackup);
     state.isDirty = false; $('saveBadge').classList.remove('saving'); $('saveStatusText').textContent = 'Сохранено';
-    if (!silent) showToast('Проект сохранён');
+    if (!silent) showToast('Проект сохранён (авто + бэкап)');
   }
 
   async function loadProjectFromObj(data) {
@@ -2959,7 +3258,7 @@
     }
     state.layers = loadedLayers.length ? loadedLayers : [createLayerObject('Слой 1', state.project.width, state.project.height)];
     state.activeLayerId = (data.activeLayerId && state.layers.some(l => l.id === data.activeLayerId)) ? data.activeLayerId : state.layers[state.layers.length - 1].id;
-    clearSelection(); state.history = []; state.historyIndex = -1;
+    lastKnownGoodBlobs.clear(); clearSelection(); state.history = []; state.historyIndex = -1;
     pushHistory('Открыт'); renderLayersUI(); zoomToFit(); scheduleComposite();
     await Storage.setSetting('lastProjectId', state.project.id);
   }
@@ -3019,7 +3318,7 @@
     $('projectTitleInput').value = state.project.name; setCanvasDimensions(w, h);
     state.layers = layers.length ? layers : [createLayerObject('Слой 1', w, h)];
     state.activeLayerId = state.layers[state.layers.length - 1].id;
-    clearSelection(); state.history = []; state.historyIndex = -1;
+    lastKnownGoodBlobs.clear(); clearSelection(); state.history = []; state.historyIndex = -1;
     pushHistory('Импорт .ora'); renderLayersUI(); zoomToFit(); scheduleComposite();
     await saveCurrentProjectToDB(true); showToast('Файл .ora импортирован');
   }
@@ -3207,6 +3506,39 @@
       });
       actions.append(btnOpen, btnDel); body.append(title, meta, actions); card.append(img, body); grid.appendChild(card);
     }
+
+    const folderName = DiskCache.getFolderName();
+    if ($('diskFolderStatus')) {
+      $('diskFolderStatus').textContent = folderName ? `OPFS-диск активен · Папка: ${folderName}` : 'OPFS-диск активен · Папка на компьютере не подключена';
+    }
+    const bList = $('diskBackupsList');
+    if (bList) {
+      bList.innerHTML = '';
+      const backups = await DiskCache.listBackups(state.project.id);
+      if (!backups.length) {
+        bList.innerHTML = '<div style="font-size:11px;color:var(--text-muted);">Бэкапы появятся после первого сохранения проекта.</div>';
+      } else {
+        for (const b of backups) {
+          const row = document.createElement('div');
+          row.className = 'shortcut-row';
+          const dt = new Date(b.lastModified).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+          const kb = Math.max(1, Math.round(b.size / 1024));
+          row.innerHTML = `<div><strong style="font-size:11.5px;">${b.label}</strong> <span style="font-size:10.5px;color:var(--text-muted);">(${dt} · ${kb} КБ)</span></div>`;
+          const btnR = document.createElement('button');
+          btnR.className = 'pro-btn'; btnR.textContent = 'Восстановить';
+          btnR.addEventListener('click', async () => {
+            try {
+              const parsed = JSON.parse(await b.fileObj.text());
+              await loadProjectFromObj(parsed);
+              closeModal('modalProjects');
+              showToast(`Восстановлено: ${b.label}`);
+            } catch { showToast('Ошибка чтения бэкапа', true); }
+          });
+          row.appendChild(btnR);
+          bList.appendChild(row);
+        }
+      }
+    }
   }
 
   let recordingActionKey = null;
@@ -3288,7 +3620,7 @@
     undo: () => undo(), redo: () => redo(), saveNow: () => saveCurrentProjectToDB(false),
     newProject: () => { if ($('newProjBg')) $('newProjBg').value = activeUiConfig.startupBg || 'transparent'; const [sw, sh] = (activeUiConfig.startupSize || '1280x720').split('x'); if ($('newProjW') && sw) $('newProjW').value = sw; if ($('newProjH') && sh) $('newProjH').value = sh; openModal('modalNewProject'); }, openProjects: () => { renderProjectsModal(); openModal('modalProjects'); },
     exportChroma: () => exportChromaFile(), exportOra: () => exportOpenRaster(),
-    openFile: () => $('hiddenFileInput').click(), importAsLayer: () => $('hiddenLayerInput').click(),
+    openFile: () => $('hiddenFileInput').click(), importAsLayer: () => $('hiddenLayerInput').click(), pickDiskFolder: () => DiskCache.pickRealFolder(),
     exportImage: () => { $('exportFilename').value = state.project.name || 'artwork'; openModal('modalExport'); },
     clearLayer: () => clearSelectedPixels(), deselect: () => clearSelection(), invertSelection: () => invertSelection(),
     resizeCanvas: () => { $('resizeW').value = state.project.width; $('resizeH').value = state.project.height; $('resizeDpi').value = state.project.dpi; openModal('modalResize'); },
@@ -3547,6 +3879,7 @@
       closeModal('modalNewProject');
     });
     $('btnNewProjFromMgr').addEventListener('click', () => { closeModal('modalProjects'); openModal('modalNewProject'); });
+    $('btnPickDiskFolder')?.addEventListener('click', async () => { await DiskCache.pickRealFolder(); renderProjectsModal(); });
     $('btnResizeConfirm').addEventListener('click', () => {
       resizeCurrentCanvas(clamp(parseInt($('resizeW').value, 10) || state.project.width, 64, 8192), clamp(parseInt($('resizeH').value, 10) || state.project.height, 64, 8192), clamp(parseInt($('resizeDpi').value, 10) || state.project.dpi, 72, 600), $('resizeMode').value);
       closeModal('modalResize');
@@ -3608,7 +3941,13 @@
     });
 
     setInterval(() => { if (state.isDirty) saveCurrentProjectToDB(true); }, 30000);
-    document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden' && state.isDirty) saveCurrentProjectToDB(true); });
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'hidden' && state.isDirty) saveCurrentProjectToDB(true);
+      else if (document.visibilityState === 'visible') checkAndRecoverGpuWipe();
+    });
+    window.addEventListener('focus', () => checkAndRecoverGpuWipe());
+    displayCanvas?.addEventListener('contextlost', (e) => { e.preventDefault(); setTimeout(checkAndRecoverGpuWipe, 300); });
+    setInterval(checkAndRecoverGpuWipe, 3500);
     window.addEventListener('pagehide', () => { saveEditorPrefs(); if (state.isDirty) saveCurrentProjectToDB(true); });
     window.addEventListener('beforeunload', () => { saveEditorPrefs(); if (state.isDirty) saveCurrentProjectToDB(true); });
   }

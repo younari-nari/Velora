@@ -29,6 +29,7 @@
             <button class="dropdown-item" data-action="importAsLayer"><span>Поместить как слой...</span><span class="kbd"></span></button>
             <div class="dropdown-sep"></div>
             <button class="dropdown-item" data-action="saveNow"><span>Сохранить в браузер</span><span class="kbd" data-kbd="saveNow"></span></button>
+            <button class="dropdown-item" data-action="pickDiskFolder"><span>Подключить папку на диске (1 авто + 3 бэкапа)...</span><span class="kbd"></span></button>
             <button class="dropdown-item" data-action="exportChroma"><span>Сохранить проект (.velora)</span><span class="kbd"></span></button>
             <button class="dropdown-item" data-action="exportOra"><span>Экспорт OpenRaster (.ora)</span><span class="kbd"></span></button>
             <div class="dropdown-sep"></div>
@@ -692,6 +693,15 @@
       </div>
       <div class="modal-body">
         <div class="projects-grid" id="projectsGrid"></div>
+        <div class="dropdown-sep" style="margin:10px 0;"></div>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+          <div>
+            <strong style="font-size:12px;">Файлы на диске (1 автосохранение + 3 бэкапа)</strong>
+            <div id="diskFolderStatus" style="font-size:11px;color:var(--text-muted);">OPFS-диск активен · Папка на компьютере не подключена</div>
+          </div>
+          <button class="pro-btn accent" id="btnPickDiskFolder">Подключить папку на диске</button>
+        </div>
+        <div id="diskBackupsList" style="display:flex;flex-direction:column;gap:5px;margin-top:6px;"></div>
       </div>
       <div class="modal-footer">
         <button class="pro-btn" id="btnNewProjFromMgr">+ Новый проект</button>
