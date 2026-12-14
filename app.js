@@ -1432,6 +1432,14 @@
       } catch {}
     }
 
+    async function clearAllHist() {
+      const root = await ensureOpfs();
+      if (!root) return;
+      try {
+        await root.removeEntry('velora_hist', { recursive: true });
+      } catch {}
+    }
+
     async function rotateAndWriteSaves(dir, basePrefix, jsonStr, forceBackup) {
       const mainName = `${basePrefix}autosave.velora`;
       const b1 = `${basePrefix}backup_1.velora`;
@@ -1514,7 +1522,7 @@
     }
 
     return {
-      ensureOpfs, writeHistBlob, readHistBlob, deleteHistBlob,
+      ensureOpfs, writeHistBlob, readHistBlob, deleteHistBlob, clearAllHist,
       saveProjectFiles, listBackups, pickRealFolder,
       getFolderName: () => userDirHandle?.name || null
     };
@@ -1583,6 +1591,9 @@
     c.getContext('2d').drawImage(l.canvas, 0, 0);
     base._tempCanvas = c;
     const hasContent = canvasHasContent(l.canvas);
+    if (!hasContent) {
+      lastKnownGoodBlobs.set(l.id, { blob: null, width: base.width, height: base.height, hasContent: false });
+    }
 
     c.toBlob(async (blob) => {
       if (blob) {
@@ -1641,18 +1652,26 @@
       if (snap.width !== state.project.width || snap.height !== state.project.height) setCanvasDimensions(snap.width, snap.height);
 
       const restored = [];
+      lastKnownGoodBlobs.clear();
       for (const l of snap.layers) {
         const c = document.createElement('canvas');
         c.width = l.width || (l.type === 'folder' ? 1 : state.project.width);
         c.height = l.height || (l.type === 'folder' ? 1 : state.project.height);
         const ctx = c.getContext('2d');
+        let usedBlob = l.blob || null;
         if (l.type !== 'folder') {
           if (l._tempCanvas) ctx.drawImage(l._tempCanvas, 0, 0);
-          else if (l.blob) await drawBlobToCtx(l.blob, ctx);
+          else if (usedBlob) await drawBlobToCtx(usedBlob, ctx);
           else if (l.diskKey) {
-            const diskBlob = await DiskCache.readHistBlob(l.diskKey);
-            if (diskBlob) await drawBlobToCtx(diskBlob, ctx);
+            usedBlob = await DiskCache.readHistBlob(l.diskKey);
+            if (usedBlob) await drawBlobToCtx(usedBlob, ctx);
           }
+          lastKnownGoodBlobs.set(l.id, {
+            blob: usedBlob,
+            width: c.width,
+            height: c.height,
+            hasContent: canvasHasContent(c)
+          });
         }
         restored.push({
           id: l.id, name: l.name, type: l.type || 'layer', parentId: l.parentId || null, collapsed: !!l.collapsed,
@@ -4082,6 +4101,7 @@
     }
 
     await Storage.init();
+    await DiskCache.clearAllHist();
     const savedShortcuts = await Storage.getSetting('shortcuts');
     if (savedShortcuts) state.shortcuts = { ...DEFAULT_SHORTCUTS, ...savedShortcuts };
     const savedRecent = await Storage.getSetting('recentColors');
