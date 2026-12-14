@@ -503,6 +503,14 @@ button:disabled {
 
 #displayCanvas.pixelated {
   image-rendering: pixelated;
+  image-rendering: crisp-edges;
+}
+#displayCanvas.zoomed-out {
+  image-rendering: -webkit-optimize-contrast;
+  image-rendering: high-quality;
+}
+.canvas-stage {
+  will-change: transform;
 }
 
 .brush-cursor {

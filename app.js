@@ -821,11 +821,15 @@
   }
 
   function applyViewportTransform() {
+    const px = Math.round(state.view.panX), py = Math.round(state.view.panY);
     canvasStage.style.width = state.project.width + 'px';
     canvasStage.style.height = state.project.height + 'px';
-    canvasStage.style.transform = `translate(${state.view.panX}px, ${state.view.panY}px) scale(${state.view.zoom})`;
+    canvasStage.style.transform = `translate3d(${px}px, ${py}px, 0) scale(${state.view.zoom})`;
     $('zoomLabel').textContent = Math.round(state.view.zoom * 100) + '%';
-    displayCanvas.classList.toggle('pixelated', state.view.zoom >= 4);
+    displayCanvas.classList.toggle('pixelated', state.view.zoom >= 1.5);
+    displayCanvas.classList.toggle('zoomed-out', state.view.zoom < 1);
+    displayCtx.imageSmoothingEnabled = state.view.zoom < 1.5;
+    displayCtx.imageSmoothingQuality = 'high';
     updateCursorAppearance();
     if (state.transform.active) drawTransformOverlay();
     else if (state.crop.active) drawCropOverlay();
@@ -1690,7 +1694,7 @@
 
   let isRecoveringGpu = false;
   async function checkAndRecoverGpuWipe() {
-    if (isRecoveringGpu || isRestoringHistory || !state.layers.length) return false;
+    if (isRecoveringGpu || isRestoringHistory || isDrawingStroke || !state.layers.length) return false;
     const broken = [];
     for (const l of state.layers) {
       if (l.type === 'folder') continue;
@@ -3173,7 +3177,7 @@
       const nctx = nc.getContext('2d');
       if (mode === 'scale') nctx.drawImage(layer.canvas, 0, 0, newW, newH);
       else nctx.drawImage(layer.canvas, Math.round((newW - oldW) / 2), Math.round((newH - oldH) / 2));
-      layer.canvas = nc; layer.ctx = nctx;
+      layer.canvas = nc; layer.ctx = nctx; layer._cachedDataUrl = null;
     }
     setCanvasDimensions(newW, newH); clearSelection();
     pushHistory('Размер холста'); renderLayersUI(); zoomToFit(); scheduleComposite(); markDirty();
@@ -3207,7 +3211,7 @@
       const nlcy = ncy + lcx * sin + lcy * cos;
 
       layer.canvas = tmp;
-      layer.ctx = tctx;
+      layer.ctx = tctx; layer._cachedDataUrl = null;
       layer.x = Math.round(nlcx - rw / 2);
       layer.y = Math.round(nlcy - rh / 2);
     }
@@ -3229,16 +3233,29 @@
       const tctx = tmp.getContext('2d');
       tctx.save(); tctx.translate(horizontal ? w : 0, horizontal ? 0 : h);
       tctx.scale(horizontal ? -1 : 1, horizontal ? 1 : -1); tctx.drawImage(layer.canvas, 0, 0); tctx.restore();
-      layer.ctx.clearRect(0, 0, w, h); layer.ctx.drawImage(tmp, 0, 0);
+      layer.ctx.clearRect(0, 0, w, h); layer.ctx.drawImage(tmp, 0, 0); layer._cachedDataUrl = null;
     }
     pushHistory('Отразить'); renderLayersUI(); scheduleComposite(); markDirty();
   }
 
+  function blobToDataUrl(blob) {
+    return new Promise((res, rej) => {
+      const r = new FileReader();
+      r.onload = () => res(r.result);
+      r.onerror = () => rej(r.error);
+      r.readAsDataURL(blob);
+    });
+  }
+
   function markDirty() {
-    saveEditorPrefs();
+    const active = getActiveLayer();
+    if (active) active._cachedDataUrl = null;
     state.isDirty = true; $('saveBadge').classList.add('saving'); $('saveStatusText').textContent = 'Изменено';
     clearTimeout(state.autosaveTimer);
-    state.autosaveTimer = setTimeout(() => saveCurrentProjectToDB(true), 800);
+    state.autosaveTimer = setTimeout(() => {
+      if (!isDrawingStroke) saveCurrentProjectToDB(true);
+      else markDirty();
+    }, 2500);
   }
 
   function serializeProjectObj() {
@@ -3250,18 +3267,59 @@
       format: 'chromastudio-v1', id: state.project.id, name: state.project.name,
       width: state.project.width, height: state.project.height, dpi: state.project.dpi,
       activeLayerId: state.activeLayerId, updatedAt: Date.now(), thumbnail: thumbC.toDataURL('image/png'),
-      layers: state.layers.map((l) => ({ id: l.id, name: l.name, type: l.type || 'layer', parentId: l.parentId || null, collapsed: !!l.collapsed, visible: l.visible, opacity: l.opacity, blendMode: l.blendMode, x: l.x || 0, y: l.y || 0, width: l.canvas.width, height: l.canvas.height, dataUrl: l.type === 'folder' ? '' : l.canvas.toDataURL('image/png') }))
+      layers: state.layers.map((l) => ({ id: l.id, name: l.name, type: l.type || 'layer', parentId: l.parentId || null, collapsed: !!l.collapsed, visible: l.visible, opacity: l.opacity, blendMode: l.blendMode, x: l.x || 0, y: l.y || 0, width: l.canvas.width, height: l.canvas.height, dataUrl: l.type === 'folder' ? '' : (l._cachedDataUrl || l.canvas.toDataURL('image/png')) }))
     };
   }
 
+  async function serializeProjectObjAsync() {
+    compositeAll();
+    const thumbC = document.createElement('canvas'); thumbC.width = 240;
+    thumbC.height = Math.max(1, Math.round(240 * (state.project.height / state.project.width)));
+    thumbC.getContext('2d').drawImage(displayCanvas, 0, 0, thumbC.width, thumbC.height);
+    const thumbBlob = await canvasToBlob(thumbC, 'image/png');
+    const thumbnail = thumbBlob ? await blobToDataUrl(thumbBlob) : '';
+
+    const layersData = [];
+    for (const l of state.layers) {
+      let dataUrl = '';
+      if (l.type !== 'folder') {
+        if (l._cachedDataUrl) {
+          dataUrl = l._cachedDataUrl;
+        } else {
+          const b = await canvasToBlob(l.canvas, 'image/png');
+          dataUrl = b ? await blobToDataUrl(b) : '';
+          l._cachedDataUrl = dataUrl;
+          await new Promise((r) => setTimeout(r, 0)); // Yield to UI thread to prevent freezes
+        }
+      }
+      layersData.push({
+        id: l.id, name: l.name, type: l.type || 'layer', parentId: l.parentId || null, collapsed: !!l.collapsed,
+        visible: l.visible, opacity: l.opacity, blendMode: l.blendMode, x: l.x || 0, y: l.y || 0,
+        width: l.canvas.width, height: l.canvas.height, dataUrl
+      });
+    }
+    return {
+      format: 'chromastudio-v1', id: state.project.id, name: state.project.name,
+      width: state.project.width, height: state.project.height, dpi: state.project.dpi,
+      activeLayerId: state.activeLayerId, updatedAt: Date.now(), thumbnail, layers: layersData
+    };
+  }
+
+  let isSavingToDb = false;
   async function saveCurrentProjectToDB(silent = false, forceBackup = false) {
-    await checkAndRecoverGpuWipe();
-    $('saveBadge').classList.add('saving'); $('saveStatusText').textContent = 'Сохранение...';
-    const data = serializeProjectObj();
-    await Storage.saveProject(data); await Storage.setSetting('lastProjectId', data.id);
-    await DiskCache.saveProjectFiles(data.id, data.name, data, !silent || forceBackup);
-    state.isDirty = false; $('saveBadge').classList.remove('saving'); $('saveStatusText').textContent = 'Сохранено';
-    if (!silent) showToast('Проект сохранён (авто + бэкап)');
+    if (isSavingToDb) return;
+    isSavingToDb = true;
+    try {
+      await checkAndRecoverGpuWipe();
+      $('saveBadge').classList.add('saving'); $('saveStatusText').textContent = 'Сохранение...';
+      const data = await serializeProjectObjAsync();
+      await Storage.saveProject(data); await Storage.setSetting('lastProjectId', data.id);
+      await DiskCache.saveProjectFiles(data.id, data.name, data, !silent || forceBackup);
+      state.isDirty = false; $('saveBadge').classList.remove('saving'); $('saveStatusText').textContent = 'Сохранено';
+      if (!silent) showToast('Проект сохранён (авто + бэкап)');
+    } finally {
+      isSavingToDb = false;
+    }
   }
 
   async function loadProjectFromObj(data) {
@@ -3966,7 +4024,7 @@
     });
     window.addEventListener('focus', () => checkAndRecoverGpuWipe());
     displayCanvas?.addEventListener('contextlost', (e) => { e.preventDefault(); setTimeout(checkAndRecoverGpuWipe, 300); });
-    setInterval(checkAndRecoverGpuWipe, 3500);
+    setInterval(checkAndRecoverGpuWipe, 8000);
     window.addEventListener('pagehide', () => { saveEditorPrefs(); if (state.isDirty) saveCurrentProjectToDB(true); });
     window.addEventListener('beforeunload', () => { saveEditorPrefs(); if (state.isDirty) saveCurrentProjectToDB(true); });
   }
