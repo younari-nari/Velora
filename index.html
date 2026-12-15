@@ -554,7 +554,7 @@
           </div>
         </div>
       </section>
-    </aside>
+</aside>
 
     <!-- STATUS BAR -->
     <footer class="statusbar">
@@ -850,7 +850,7 @@
           <button type="button" class="ui-tab-btn active" data-uitab="presets">Пресеты (50)</button>
           <button type="button" class="ui-tab-btn" data-uitab="colors">Цвета и стиль</button>
           <button type="button" class="ui-tab-btn" data-uitab="layout">Макет и свобода</button>
-          <button type="button" class="ui-tab-btn" data-uitab="startup">Старт и холст</button>
+          <button type="button" class="ui-tab-btn" data-uitab="startup">Старт и автосейв</button>
         </div>
 
         <div class="ui-tab-pane active" data-uipane="presets">
@@ -989,6 +989,18 @@
                 <option value="2560x1440">2K 2560 × 1440</option>
                 <option value="2048x2048">Квадрат 2048 × 2048</option>
                 <option value="2480x3508">A4 (300 DPI) 2480 × 3508</option>
+              </select>
+            </div>
+            <div class="form-field">
+              <label>Частота автосохранения</label>
+              <select id="uiAutosaveSec">
+                <option value="0">Выключено (только вручную Ctrl+S)</option>
+                <option value="10">Каждые 10 секунд</option>
+                <option value="30">Каждые 30 секунд (рекомендуется)</option>
+                <option value="60">Раз в 1 минуту</option>
+                <option value="180">Раз в 3 минуты</option>
+                <option value="300">Раз в 5 минут</option>
+                <option value="600">Раз в 10 минут</option>
               </select>
             </div>
           </div>

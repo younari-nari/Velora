@@ -1,8 +1,35 @@
+/*
+  =====================================================================
+  VELORA STUDIO — ОСНОВНАЯ ЛОГИКА (app.js)
+  =====================================================================
+  Файл разбит на понятные пронумерованные блоки:
+   1. УТИЛИТЫ И ПОМОЩНИКИ (работа с DOM, цветами, математика)
+   2. КОДЕКИ .ORA (OpenRaster) И .PSD (Photoshop)
+   3. ХРАНИЛИЩЕ INDEXEDDB (проекты и пользовательские настройки)
+   4. ПАНЕЛЬ ИНСТРУМЕНТОВ И БИБЛИОТЕКА 200 КИСТЕЙ
+   5. СОСТОЯНИЕ РЕДАКТОРА (STATE — параметры кисти, холста, истории)
+   6. РЕНДЕР ХОЛСТА, ЗУМ И МАСШТАБИРОВАНИЕ
+   7. СЛОИ, ПАПКИ, МУЛЬТИВЫДЕЛЕНИЕ И ПЕРЕТАСКИВАНИЕ (DRAG & DROP)
+   8. ИСТОРИЯ ОТМЕНЫ (OPFS НА ДИСКЕ) И ЗАЩИТА ОТ СБРОСА GPU
+   9. ВЫДЕЛЕНИЕ, ВОЛШЕБНАЯ ПАЛОЧКА И ЗАПЛАТКА
+  10. СВОБОДНАЯ ТРАНСФОРМАЦИЯ (Ctrl+T) И КАДРИРОВАНИЕ
+  11. ДВИЖОК КИСТИ (С КЕШЕМ ОТПЕЧАТКОВ) И ИНСТРУМЕНТЫ РЕТУШИ
+  12. ОБРАБОТКА МЫШИ, СТИЛУСА И ТАЧА (POINTER EVENTS)
+  13. ПАЛИТРА ЦВЕТОВ И КАТАЛОГ КИСТЕЙ
+  14. ИМПОРТ, ЭКСПОРТ, АВТОСОХРАНЕНИЕ И 3 РОТИРУЕМЫХ БЭКАПА
+  15. ПАНЕЛЬ ПАРАМЕТРОВ И ПЕРЕКЛЮЧЕНИЕ ИНСТРУМЕНТОВ
+  16. МОДАЛЬНЫЕ ОКНА И ГОРЯЧИЕ КЛАВИШИ
+  17. НАСТРОЙКИ РЕДАКТОРА И ТЕКСТОВЫЙ ИНСТРУМЕНТ
+  18. ЗАПУСК ПРИЛОЖЕНИЯ (BOOTSTRAP)
+  19. ШРИФТЫ GOOGLE FONTS (600+)
+  20. КАСТОМИЗАЦИЯ ИНТЕРФЕЙСА (50 ТЕМ, МАКЕТ, АВТОСЕЙВ)
+  =====================================================================
+*/
 (() => {
   'use strict';
 
   /* =========================================================
-     1. UTILITIES
+     1. УТИЛИТЫ И ПОМОЩНИКИ
   ========================================================= */
   const $ = (id) => document.getElementById(id);
   const uid = () => 'id_' + Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
@@ -92,7 +119,7 @@
   }
 
   /* =========================================================
-     2. ZIP / OPENRASTER (.ORA) & PHOTOSHOP (.PSD) CODECS
+     2. КОДЕКИ .ORA (OpenRaster) И .PSD (Photoshop)
   ========================================================= */
   const crcTable = (() => {
     const t = new Uint32Array(256);
@@ -242,7 +269,7 @@
   }
 
   /* =========================================================
-     3. INDEXEDDB STORAGE
+     3. ХРАНИЛИЩЕ INDEXEDDB (проекты и настройки)
   ========================================================= */
   const Storage = {
     db: null,
@@ -322,7 +349,7 @@
   };
 
   /* =========================================================
-     4. TOOL GROUPS (FLYOUTS) & 200-BRUSH LIBRARY
+     4. ИНСТРУМЕНТЫ И БИБЛИОТЕКА 200 КИСТЕЙ
   ========================================================= */
   const TOOL_GROUPS = {
     move: [
@@ -709,7 +736,7 @@
   ];
 
   /* =========================================================
-     5. STATE
+     5. СОСТОЯНИЕ РЕДАКТОРА (STATE)
   ========================================================= */
   const state = {
     project: { id: uid(), name: 'Без названия', width: 1280, height: 720, dpi: 300 },
@@ -773,7 +800,7 @@
   };
 
   /* =========================================================
-     6. RENDERING & VIEWPORT
+     6. РЕНДЕР ХОЛСТА, ЗУМ И МАСШТАБИРОВАНИЕ
   ========================================================= */
   const displayCanvas = $('displayCanvas');
   const displayCtx = displayCanvas.getContext('2d', { alpha: true });
@@ -861,7 +888,7 @@
   }
 
   /* =========================================================
-     7. LAYERS (Folders, Multi-Select, Mouse Drag-and-Drop)
+     7. СЛОИ, ПАПКИ, МУЛЬТИВЫДЕЛЕНИЕ И DRAG-AND-DROP
   ========================================================= */
   const SVG_EYE_ON = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>';
   const SVG_EYE_OFF = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"/><line x1="1" y1="1" x2="23" y2="23"/></svg>';
@@ -972,6 +999,19 @@
     const found = state.layers.find((l) => l.id === state.activeLayerId);
     if (found) return found;
     return state.layers.find((l) => l.type !== 'folder') || state.layers[0];
+  }
+
+  function refreshActiveLayerThumb() {
+    const active = getActiveLayer();
+    if (!active || active.type === 'folder') return;
+    const item = $('layersList')?.querySelector(`.layer-item[data-layer-id="${active.id}"] canvas.layer-thumb`);
+    if (item) {
+      const tctx = item.getContext('2d');
+      tctx.clearRect(0, 0, item.width, item.height);
+      tctx.drawImage(active.canvas, 0, 0, item.width, item.height);
+    } else {
+      renderLayersUI();
+    }
   }
 
   function renderLayersUI() {
@@ -1533,7 +1573,7 @@
   })();
 
   /* =========================================================
-     8. UNDO / REDO (CPU-RAM Blob History + GPU Wipe Recovery)
+     8. ИСТОРИЯ ОТМЕНЫ (OPFS) И ЗАЩИТА ОТ СБРОСА GPU
   ========================================================= */
   const _probeCanvas = document.createElement('canvas');
   _probeCanvas.width = 16; _probeCanvas.height = 16;
@@ -1599,19 +1639,24 @@
       lastKnownGoodBlobs.set(l.id, { blob: null, width: base.width, height: base.height, hasContent: false });
     }
 
-    c.toBlob(async (blob) => {
-      if (blob) {
-        lastKnownGoodBlobs.set(l.id, { blob, width: base.width, height: base.height, hasContent });
-        const dKey = `${state.project.id}_${l.id}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-        const ok = await DiskCache.writeHistBlob(dKey, blob);
-        if (ok) { base.diskKey = dKey; base.blob = null; }
-        else { base.blob = blob; }
-      }
-      if (base._tempCanvas) {
-        freeCanvasMemory(base._tempCanvas);
-        base._tempCanvas = null;
-      }
-    }, 'image/png');
+    const compressEntry = () => {
+      if (isDrawingStroke) { setTimeout(compressEntry, 250); return; }
+      if (!base._tempCanvas) return;
+      base._tempCanvas.toBlob(async (blob) => {
+        if (blob) {
+          lastKnownGoodBlobs.set(l.id, { blob, width: base.width, height: base.height, hasContent });
+          const dKey = `${state.project.id}_${l.id}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+          const ok = await DiskCache.writeHistBlob(dKey, blob);
+          if (ok) { base.diskKey = dKey; base.blob = null; }
+          else { base.blob = blob; }
+        }
+        if (base._tempCanvas) {
+          freeCanvasMemory(base._tempCanvas);
+          base._tempCanvas = null;
+        }
+      }, 'image/png');
+    };
+    setTimeout(compressEntry, 200);
 
     return base;
   }
@@ -1735,7 +1780,7 @@
   }
 
   /* =========================================================
-     9. SELECTION, MAGIC WAND, QUICK SELECT, PATCH TOOL
+     9. ВЫДЕЛЕНИЕ, ВОЛШЕБНАЯ ПАЛОЧКА И ЗАПЛАТКА
   ========================================================= */
   function ensureSelectionMask() {
     if (!state.selection.maskCanvas || state.selection.maskCanvas.width !== state.project.width || state.selection.maskCanvas.height !== state.project.height) {
@@ -1930,7 +1975,7 @@
   }
 
   /* =========================================================
-     10. FREE TRANSFORM & CROP
+     10. СВОБОДНАЯ ТРАНСФОРМАЦИЯ И КАДРИРОВАНИЕ
   ========================================================= */
   function startFreeTransform(initialScale = 1) {
     const active = getActiveLayer(); if (!active) return;
@@ -2074,9 +2119,38 @@
   }
 
   /* =========================================================
-     11. BRUSH ENGINE & RETOUCH / CORRECTION TOOLS
+     11. ДВИЖОК КИСТИ И ИНСТРУМЕНТЫ РЕТУШИ
   ========================================================= */
   let lastPt = null, smoothPt = null, distRemainder = 0, moveStart = null, moveLayerSnapshot = null, moveStartLayerPos = { x: 0, y: 0 }, panStart = null, isPanning = false, shapeStart = null;
+
+  let _softDabCanvas = null, _softDabCtx = null, _softDabKey = '';
+  function getSoftRoundDab(radius, color, hardness) {
+    const rInt = Math.max(2, Math.ceil(radius));
+    const size = rInt * 2;
+    const key = `${rInt}_${color}_${Math.round(hardness)}`;
+    if (_softDabCanvas && _softDabKey === key) return _softDabCanvas;
+    if (!_softDabCanvas) {
+      _softDabCanvas = document.createElement('canvas');
+      _softDabCtx = _softDabCanvas.getContext('2d');
+    }
+    if (_softDabCanvas.width !== size || _softDabCanvas.height !== size) {
+      _softDabCanvas.width = size;
+      _softDabCanvas.height = size;
+    } else {
+      _softDabCtx.clearRect(0, 0, size, size);
+    }
+    const innerR = rInt * (hardness / 100) * 0.85;
+    const grad = _softDabCtx.createRadialGradient(rInt, rInt, innerR, rInt, rInt, rInt);
+    const rgb = hexToRgb(color);
+    grad.addColorStop(0, `rgba(${rgb.r},${rgb.g},${rgb.b},1)`);
+    grad.addColorStop(1, `rgba(${rgb.r},${rgb.g},${rgb.b},0)`);
+    _softDabCtx.fillStyle = grad;
+    _softDabCtx.beginPath();
+    _softDabCtx.arc(rInt, rInt, rInt, 0, Math.PI * 2);
+    _softDabCtx.fill();
+    _softDabKey = key;
+    return _softDabCanvas;
+  }
 
   function drawDab(ctx, x, y, radius, color, hardness, shape, angleDeg, scatter, alpha, opts = {}) {
     const sj = opts.sizeJitter || 0;
@@ -2108,13 +2182,8 @@
       if (hardness >= 96 || radius < 1.5) {
         ctx.beginPath(); ctx.arc(0, 0, radius, 0, Math.PI * 2); ctx.fill();
       } else {
-        const innerR = radius * (hardness / 100) * 0.85;
-        const grad = ctx.createRadialGradient(0, 0, innerR, 0, 0, radius);
-        const rgb = hexToRgb(color);
-        grad.addColorStop(0, `rgba(${rgb.r},${rgb.g},${rgb.b},1)`);
-        grad.addColorStop(1, `rgba(${rgb.r},${rgb.g},${rgb.b},0)`);
-        ctx.fillStyle = grad;
-        ctx.beginPath(); ctx.arc(0, 0, radius, 0, Math.PI * 2); ctx.fill();
+        const dabImg = getSoftRoundDab(radius, color, hardness);
+        ctx.drawImage(dabImg, -radius, -radius, radius * 2, radius * 2);
       }
     } else if (shape === 'flat') {
       ctx.beginPath(); ctx.ellipse(0, 0, radius, Math.max(1, radius * (roundness < 0.9 ? roundness : 0.28)), 0, 0, Math.PI * 2); ctx.fill();
@@ -2566,7 +2635,7 @@
   }
 
   /* =========================================================
-     12. POINTER EVENTS
+     12. ОБРАБОТКА МЫШИ, СТИЛУСА И ТАЧА
   ========================================================= */
   function clientToCanvas(clientX, clientY) {
     const rect = canvasViewport.getBoundingClientRect();
@@ -2580,18 +2649,31 @@
     $('pressureFill').style.width = Math.round(p * 100) + '%';
   }
 
+  let _lastCursorKey = '';
   function updateCursorAppearance(e = null) {
     const ringTools = ['brush', 'pencil', 'mixerBrush', 'eraser', 'clone', 'spotHeal', 'smudge', 'blur', 'sharpen', 'dodge', 'burn', 'sponge', 'quickSelect'];
     const showRing = ringTools.includes(state.tool) && !state.spacePressed && !isPanning && !state.transform.active;
     if (!showRing) {
-      brushCursor.style.display = 'none';
-      canvasViewport.style.cursor = state.spacePressed || state.tool === 'hand' ? 'grab' : state.tool === 'zoom' ? 'zoom-in' : state.tool === 'move' ? 'move' : state.tool === 'text' ? 'text' : 'crosshair';
+      if (_lastCursorKey !== 'none_' + state.tool + state.spacePressed) {
+        brushCursor.style.display = 'none';
+        canvasViewport.style.cursor = state.spacePressed || state.tool === 'hand' ? 'grab' : state.tool === 'zoom' ? 'zoom-in' : state.tool === 'move' ? 'move' : state.tool === 'text' ? 'text' : 'crosshair';
+        _lastCursorKey = 'none_' + state.tool + state.spacePressed;
+      }
       return;
     }
-    canvasViewport.style.cursor = 'none';
-    const sizePx = Math.max(4, state.brush.size * state.view.zoom);
-    brushCursor.style.width = sizePx + 'px'; brushCursor.style.height = sizePx + 'px';
-    if (e) { brushCursor.style.display = 'block'; brushCursor.style.left = e.clientX + 'px'; brushCursor.style.top = e.clientY + 'px'; }
+    const sizePx = Math.max(4, Math.round(state.brush.size * state.view.zoom * 10) / 10);
+    const key = 'ring_' + sizePx;
+    if (_lastCursorKey !== key) {
+      canvasViewport.style.cursor = 'none';
+      brushCursor.style.width = sizePx + 'px';
+      brushCursor.style.height = sizePx + 'px';
+      _lastCursorKey = key;
+    }
+    if (e) {
+      if (brushCursor.style.display !== 'block') brushCursor.style.display = 'block';
+      brushCursor.style.left = e.clientX + 'px';
+      brushCursor.style.top = e.clientY + 'px';
+    }
   }
 
   canvasViewport.addEventListener('pointerdown', (e) => {
@@ -2722,7 +2804,9 @@
       state.mixerColor = d[3] > 20 ? rgbToHex((fg.r + d[0]) / 2, (fg.g + d[1]) / 2, (fg.b + d[2]) / 2) : state.fgColor;
     }
 
-    strokeCanvas.width = state.project.width; strokeCanvas.height = state.project.height;
+    if (strokeCanvas.width !== state.project.width || strokeCanvas.height !== state.project.height) {
+      strokeCanvas.width = state.project.width; strokeCanvas.height = state.project.height;
+    }
     strokeCtx.clearRect(0, 0, strokeCanvas.width, strokeCanvas.height);
     const pressure = e.pointerType === 'pen' ? (e.pressure > 0 ? e.pressure : 0.5) : 0.5;
 
@@ -2938,7 +3022,7 @@
       active.ctx.save(); active.ctx.globalAlpha = state.brush.opacity / 100; active.ctx.drawImage(strokeCanvas, -(active.x || 0), -(active.y || 0)); active.ctx.restore();
       strokeCtx.clearRect(0, 0, strokeCanvas.width, strokeCanvas.height);
     }
-    pushHistory('Штрих'); renderLayersUI(); scheduleComposite(); markDirty();
+    pushHistory('Штрих'); refreshActiveLayerThumb(); scheduleComposite(); markDirty();
   }
 
   canvasViewport.addEventListener('pointerup', finishPointerAction);
@@ -2951,7 +3035,7 @@
   }, { passive: false });
 
   /* =========================================================
-     13. COLOR PICKER & 200 BRUSHES UI
+     13. ПАЛИТРА ЦВЕТОВ И КАТАЛОГ КИСТЕЙ
   ========================================================= */
   function drawSVBox() {
     const canvas = $('svCanvas'), ctx = canvas.getContext('2d'), w = canvas.width, h = canvas.height;
@@ -3146,7 +3230,7 @@
   }
 
   /* =========================================================
-     14. IMPORT / EXPORT / AUTOSAVE
+     14. ИМПОРТ, ЭКСПОРТ И АВТОСОХРАНЕНИЕ (1 АВТО + 3 БЭКАПА)
   ========================================================= */
   function setCanvasDimensions(w, h) {
     state.project.width = w; state.project.height = h;
@@ -3251,11 +3335,20 @@
     const active = getActiveLayer();
     if (active) active._cachedDataUrl = null;
     state.isDirty = true; $('saveBadge').classList.add('saving'); $('saveStatusText').textContent = 'Изменено';
-    clearTimeout(state.autosaveTimer);
-    state.autosaveTimer = setTimeout(() => {
-      if (!isDrawingStroke) saveCurrentProjectToDB(true);
-      else markDirty();
-    }, 2500);
+    const intervalSec = Number.isFinite(activeUiConfig?.autosaveIntervalSec) ? activeUiConfig.autosaveIntervalSec : 30;
+    if (intervalSec <= 0) {
+      clearTimeout(state.autosaveTimer);
+      state.autosaveTimer = null;
+      return;
+    }
+    if (!state.autosaveTimer) {
+      state.autosaveTimer = setTimeout(() => {
+        state.autosaveTimer = null;
+        if (!state.isDirty) return;
+        if (!isDrawingStroke) saveCurrentProjectToDB(true);
+        else markDirty();
+      }, intervalSec * 1000);
+    }
   }
 
   function serializeProjectObj() {
@@ -3308,6 +3401,8 @@
   let isSavingToDb = false;
   async function saveCurrentProjectToDB(silent = false, forceBackup = false) {
     if (isSavingToDb) return;
+    clearTimeout(state.autosaveTimer);
+    state.autosaveTimer = null;
     isSavingToDb = true;
     try {
       await checkAndRecoverGpuWipe();
@@ -3459,7 +3554,7 @@
   }
 
   /* =========================================================
-     15. OPTIONS BAR, FLYOUTS & TOOL SWITCHING
+     15. ПАНЕЛЬ ПАРАМЕТРОВ И ПЕРЕКЛЮЧЕНИЕ ИНСТРУМЕНТОВ
   ========================================================= */
   const TOOL_TITLES = {
     move: 'Перемещение', rectSelect: 'Прямоугольная область', ellipseSelect: 'Овальная область',
@@ -3557,7 +3652,7 @@
   }
 
   /* =========================================================
-     16. MODALS, SHORTCUTS & INIT
+     16. МОДАЛЬНЫЕ ОКНА И ГОРЯЧИЕ КЛАВИШИ
   ========================================================= */
   function openModal(id) { $(id).classList.add('open'); }
   function closeModal(id) { $(id).classList.remove('open'); }
@@ -4034,6 +4129,9 @@
   window.addEventListener('appinstalled', () => { deferredInstallPrompt = null; const b = $('btnInstallPwa'); if (b) b.style.display = 'none'; showToast('Velora установлено'); });
 
 
+  /* =========================================================
+     17. НАСТРОЙКИ РЕДАКТОРА И ТЕКСТОВЫЙ ИНСТРУМЕНТ
+  ========================================================= */
   function saveEditorPrefs() {
     const prefs = {
       fgColor: state.fgColor,
@@ -4145,6 +4243,9 @@
     markDirty();
   }
 
+  /* =========================================================
+     18. ЗАПУСК ПРИЛОЖЕНИЯ (BOOTSTRAP)
+  ========================================================= */
   async function bootstrap() {
     if ('serviceWorker' in navigator && location.protocol.startsWith('http')) navigator.serviceWorker.register('./sw.js').catch(() => {});
     const installBtn = $('btnInstallPwa');
@@ -4216,6 +4317,9 @@
     'Courier New','Consolas','Monaco','monospace'
   ]);
 
+  /* =========================================================
+     19. ШРИФТЫ GOOGLE FONTS (600+)
+  ========================================================= */
   function loadGoogleFont(name) {
     if (!name || SYSTEM_FONTS.has(name) || loadedFontSet.has(name) || !navigator.onLine) return;
     loadedFontSet.add(name);
@@ -4373,6 +4477,9 @@
   }
 
   // ===== VELORA: UI CUSTOMIZATION (50 PRESETS + FULL FREEDOM) =====
+  /* =========================================================
+     20. КАСТОМИЗАЦИЯ ИНТЕРФЕЙСА (50 ТЕМ И АВТОСЕЙВ)
+  ========================================================= */
   const UI_PRESETS = [{"id": "velora-default", "name": "Velora Studio (По умолчанию)", "cat": "Профессиональные", "vars": {"--bg-void": "#0c0c0e", "--bg-panel": "#151518", "--bg-surface": "#1c1c21", "--bg-elevated": "#24242b", "--border": "#2a2a32", "--text-main": "#e6e6ec", "--text-muted": "#9393a3", "--purple": "#7c5cff", "--green": "#10b981", "--radius": "4px"}}, {"id": "ps-dark", "name": "Photoshop Dark", "cat": "Профессиональные", "vars": {"--bg-void": "#1e1e1e", "--bg-panel": "#2b2b2b", "--bg-surface": "#323232", "--bg-elevated": "#3d3d3d", "--border": "#454545", "--text-main": "#e8e8e8", "--text-muted": "#a0a0a0", "--purple": "#2680eb", "--green": "#2d9d78", "--radius": "3px"}}, {"id": "ps-midnight", "name": "Photoshop Midnight", "cat": "Профессиональные", "vars": {"--bg-void": "#121316", "--bg-panel": "#1a1b20", "--bg-surface": "#22242b", "--bg-elevated": "#2c2f38", "--border": "#353945", "--text-main": "#e4e7ef", "--text-muted": "#8f96a8", "--purple": "#3b82f6", "--green": "#10b981", "--radius": "3px"}}, {"id": "krita-dark", "name": "Krita Dark", "cat": "Профессиональные", "vars": {"--bg-void": "#222222", "--bg-panel": "#313131", "--bg-surface": "#3a3a3a", "--bg-elevated": "#454545", "--border": "#505050", "--text-main": "#e6e6e6", "--text-muted": "#9f9f9f", "--purple": "#3daee9", "--green": "#27ae60", "--radius": "2px"}}, {"id": "krita-neutral", "name": "Krita Neutral Gray", "cat": "Профессиональные", "vars": {"--bg-void": "#3c3c3c", "--bg-panel": "#474747", "--bg-surface": "#525252", "--bg-elevated": "#5e5e5e", "--border": "#686868", "--text-main": "#f2f2f2", "--text-muted": "#c8c8c8", "--purple": "#4da6ff", "--green": "#2ecc71", "--radius": "2px"}}, {"id": "blender-dark", "name": "Blender Studio", "cat": "Профессиональные", "vars": {"--bg-void": "#1d1d1d", "--bg-panel": "#282828", "--bg-surface": "#303030", "--bg-elevated": "#3d3d3d", "--border": "#474747", "--text-main": "#e5e5e5", "--text-muted": "#9d9d9d", "--purple": "#4772b3", "--green": "#5680c2", "--radius": "4px"}}, {"id": "csp-slate", "name": "Clip Studio Slate", "cat": "Профессиональные", "vars": {"--bg-void": "#1c1e22", "--bg-panel": "#26292e", "--bg-surface": "#2f333a", "--bg-elevated": "#3a3f47", "--border": "#444a54", "--text-main": "#eceff4", "--text-muted": "#9aa2b1", "--purple": "#5e81ac", "--green": "#88c0d0", "--radius": "3px"}}, {"id": "figma-charcoal", "name": "Figma Charcoal", "cat": "Профессиональные", "vars": {"--bg-void": "#181818", "--bg-panel": "#222222", "--bg-surface": "#2c2c2c", "--bg-elevated": "#383838", "--border": "#404040", "--text-main": "#ffffff", "--text-muted": "#a3a3a3", "--purple": "#0d99ff", "--green": "#14ae5c", "--radius": "6px"}}, {"id": "davinci-carbon", "name": "DaVinci Carbon", "cat": "Профессиональные", "vars": {"--bg-void": "#141416", "--bg-panel": "#1d1d21", "--bg-surface": "#25252b", "--bg-elevated": "#2f2f37", "--border": "#383842", "--text-main": "#e2e2e8", "--text-muted": "#8e8e9c", "--purple": "#e67e22", "--green": "#2ecc71", "--radius": "3px"}}, {"id": "affinity-graphite", "name": "Affinity Graphite", "cat": "Профессиональные", "vars": {"--bg-void": "#19191b", "--bg-panel": "#232326", "--bg-surface": "#2c2c30", "--bg-elevated": "#36363b", "--border": "#404047", "--text-main": "#e8e8ed", "--text-muted": "#9898a6", "--purple": "#8b5cf6", "--green": "#06b6d4", "--radius": "4px"}}, {"id": "amoled-black", "name": "AMOLED Pure Black", "cat": "Тёмные", "vars": {"--bg-void": "#000000", "--bg-panel": "#08080a", "--bg-surface": "#111115", "--bg-elevated": "#191920", "--border": "#22222c", "--text-main": "#f2f2f7", "--text-muted": "#8a8a9e", "--purple": "#7c5cff", "--green": "#10b981", "--radius": "4px"}}, {"id": "obsidian-violet", "name": "Obsidian Violet", "cat": "Тёмные", "vars": {"--bg-void": "#0e0c14", "--bg-panel": "#15121e", "--bg-surface": "#1d1929", "--bg-elevated": "#272236", "--border": "#322b45", "--text-main": "#ede9fe", "--text-muted": "#a78bfa", "--purple": "#9333ea", "--green": "#10b981", "--radius": "6px"}}, {"id": "emerald-night", "name": "Emerald Night", "cat": "Тёмные", "vars": {"--bg-void": "#09100d", "--bg-panel": "#0f1a15", "--bg-surface": "#15241d", "--bg-elevated": "#1d3128", "--border": "#264034", "--text-main": "#ecfdf5", "--text-muted": "#86efac", "--purple": "#10b981", "--green": "#34d399", "--radius": "5px"}}, {"id": "deep-ocean", "name": "Deep Ocean", "cat": "Тёмные", "vars": {"--bg-void": "#09111a", "--bg-panel": "#0f1b29", "--bg-surface": "#152436", "--bg-elevated": "#1d3147", "--border": "#263f5c", "--text-main": "#e0f2fe", "--text-muted": "#7dd3fc", "--purple": "#0284c7", "--green": "#14b8a6", "--radius": "5px"}}, {"id": "nord-dark", "name": "Nordic Frost", "cat": "Тёмные", "vars": {"--bg-void": "#242933", "--bg-panel": "#2e3440", "--bg-surface": "#3b4252", "--bg-elevated": "#434c5e", "--border": "#4c566a", "--text-main": "#eceff4", "--text-muted": "#d8dee9", "--purple": "#88c0d0", "--green": "#a3be8c", "--radius": "4px"}}, {"id": "dracula", "name": "Dracula Studio", "cat": "Тёмные", "vars": {"--bg-void": "#1e1f29", "--bg-panel": "#282a36", "--bg-surface": "#313444", "--bg-elevated": "#3d4054", "--border": "#44475a", "--text-main": "#f8f8f2", "--text-muted": "#bd93f9", "--purple": "#ff79c6", "--green": "#50fa7b", "--radius": "5px"}}, {"id": "tokyo-night", "name": "Tokyo Night", "cat": "Тёмные", "vars": {"--bg-void": "#16161e", "--bg-panel": "#1a1b26", "--bg-surface": "#24283b", "--bg-elevated": "#2f354d", "--border": "#3b4261", "--text-main": "#c0caf5", "--text-muted": "#7aa2f7", "--purple": "#bb9af7", "--green": "#9ece6a", "--radius": "5px"}}, {"id": "catppuccin-mocha", "name": "Catppuccin Mocha", "cat": "Тёмные", "vars": {"--bg-void": "#181825", "--bg-panel": "#1e1e2e", "--bg-surface": "#27273a", "--bg-elevated": "#313244", "--border": "#45475a", "--text-main": "#cdd6f4", "--text-muted": "#a6adc8", "--purple": "#cba6f7", "--green": "#a6e3a1", "--radius": "6px"}}, {"id": "monokai-pro", "name": "Monokai Pro", "cat": "Тёмные", "vars": {"--bg-void": "#19181a", "--bg-panel": "#221f22", "--bg-surface": "#2d2a2e", "--bg-elevated": "#383539", "--border": "#464247", "--text-main": "#fcfcfa", "--text-muted": "#939293", "--purple": "#ab9df2", "--green": "#a9dc76", "--radius": "4px"}}, {"id": "gruvbox-dark", "name": "Gruvbox Warm", "cat": "Тёмные", "vars": {"--bg-void": "#1d2021", "--bg-panel": "#282828", "--bg-surface": "#32302f", "--bg-elevated": "#3c3836", "--border": "#504945", "--text-main": "#ebdbb2", "--text-muted": "#a89984", "--purple": "#d3869b", "--green": "#b8bb26", "--radius": "3px"}}, {"id": "one-dark", "name": "One Dark Pro", "cat": "Тёмные", "vars": {"--bg-void": "#1e2127", "--bg-panel": "#23272e", "--bg-surface": "#282c34", "--bg-elevated": "#323842", "--border": "#3e4451", "--text-main": "#abb2bf", "--text-muted": "#7f848e", "--purple": "#c678dd", "--green": "#98c379", "--radius": "4px"}}, {"id": "solarized-dark", "name": "Solarized Dark", "cat": "Тёмные", "vars": {"--bg-void": "#00212b", "--bg-panel": "#002b36", "--bg-surface": "#073642", "--bg-elevated": "#0d4352", "--border": "#175263", "--text-main": "#eee8d5", "--text-muted": "#93a1a1", "--purple": "#268bd2", "--green": "#2aa198", "--radius": "3px"}}, {"id": "cyberpunk", "name": "Cyberpunk 2077", "cat": "Неон и Кибер", "vars": {"--bg-void": "#0d0914", "--bg-panel": "#150e20", "--bg-surface": "#1e142e", "--bg-elevated": "#291b3e", "--border": "#3c2459", "--text-main": "#fef08a", "--text-muted": "#c084fc", "--purple": "#f43f5e", "--green": "#22d3ee", "--radius": "2px"}}, {"id": "synthwave-84", "name": "Synthwave 84", "cat": "Неон и Кибер", "vars": {"--bg-void": "#171126", "--bg-panel": "#211836", "--bg-surface": "#2a1f45", "--bg-elevated": "#362759", "--border": "#4a3378", "--text-main": "#f8e8ff", "--text-muted": "#ff7edb", "--purple": "#ff4ecd", "--green": "#36f9f6", "--radius": "6px"}}, {"id": "matrix-term", "name": "Matrix Terminal", "cat": "Неон и Кибер", "vars": {"--bg-void": "#030a04", "--bg-panel": "#061408", "--bg-surface": "#0a1f0d", "--bg-elevated": "#102b14", "--border": "#18401e", "--text-main": "#bbf7d0", "--text-muted": "#4ade80", "--purple": "#22c55e", "--green": "#10b981", "--radius": "2px"}}, {"id": "laser-magenta", "name": "Laser Magenta", "cat": "Неон и Кибер", "vars": {"--bg-void": "#120814", "--bg-panel": "#1b0d20", "--bg-surface": "#25122c", "--bg-elevated": "#32183b", "--border": "#452152", "--text-main": "#fae8ff", "--text-muted": "#e879f9", "--purple": "#ec4899", "--green": "#06b6d4", "--radius": "6px"}}, {"id": "electric-cyan", "name": "Electric Cyan", "cat": "Неон и Кибер", "vars": {"--bg-void": "#061016", "--bg-panel": "#0b1a24", "--bg-surface": "#102533", "--bg-elevated": "#163245", "--border": "#1f445e", "--text-main": "#ecfeff", "--text-muted": "#67e8f9", "--purple": "#06b6d4", "--green": "#10b981", "--radius": "4px"}}, {"id": "ultraviolet", "name": "Ultraviolet Glow", "cat": "Неон и Кибер", "vars": {"--bg-void": "#090714", "--bg-panel": "#100d21", "--bg-surface": "#181330", "--bg-elevated": "#221b42", "--border": "#31275c", "--text-main": "#f3e8ff", "--text-muted": "#a855f7", "--purple": "#8b5cf6", "--green": "#38bdf8", "--radius": "8px"}}, {"id": "toxic-lime", "name": "Toxic Lime", "cat": "Неон и Кибер", "vars": {"--bg-void": "#0b0e08", "--bg-panel": "#12170d", "--bg-surface": "#1a2113", "--bg-elevated": "#232d19", "--border": "#303d22", "--text-main": "#ecfccb", "--text-muted": "#a3e635", "--purple": "#84cc16", "--green": "#22c55e", "--radius": "4px"}}, {"id": "crimson-pulse", "name": "Crimson Pulse", "cat": "Неон и Кибер", "vars": {"--bg-void": "#14080a", "--bg-panel": "#1f0d10", "--bg-surface": "#2b1216", "--bg-elevated": "#38181d", "--border": "#4a2026", "--text-main": "#ffe4e6", "--text-muted": "#fda4af", "--purple": "#ef4444", "--green": "#f59e0b", "--radius": "4px"}}, {"id": "arcade-sunset", "name": "Arcade Sunset", "cat": "Неон и Кибер", "vars": {"--bg-void": "#180d14", "--bg-panel": "#24141d", "--bg-surface": "#301b27", "--bg-elevated": "#3d2332", "--border": "#522e42", "--text-main": "#fff1f2", "--text-muted": "#fb7185", "--purple": "#f97316", "--green": "#eab308", "--radius": "6px"}}, {"id": "vaporwave", "name": "Vaporwave Night", "cat": "Неон и Кибер", "vars": {"--bg-void": "#130f26", "--bg-panel": "#1c1638", "--bg-surface": "#251e4a", "--bg-elevated": "#30275e", "--border": "#40347a", "--text-main": "#fdf2f8", "--text-muted": "#f472b6", "--purple": "#c084fc", "--green": "#2dd4bf", "--radius": "8px"}}, {"id": "light-studio", "name": "Light Studio", "cat": "Светлые", "vars": {"--bg-void": "#e4e4e9", "--bg-panel": "#f4f4f6", "--bg-surface": "#ffffff", "--bg-elevated": "#ebebf0", "--border": "#d4d4dc", "--text-main": "#18181b", "--text-muted": "#52525b", "--purple": "#6d28d9", "--green": "#059669", "--radius": "4px"}}, {"id": "paper-white", "name": "Paper White", "cat": "Светлые", "vars": {"--bg-void": "#eae7e1", "--bg-panel": "#f6f4f0", "--bg-surface": "#ffffff", "--bg-elevated": "#efece6", "--border": "#dcd7ce", "--text-main": "#1f1d1a", "--text-muted": "#666159", "--purple": "#7c5cff", "--green": "#10b981", "--radius": "5px"}}, {"id": "warm-parchment", "name": "Warm Parchment", "cat": "Светлые", "vars": {"--bg-void": "#e8dfd1", "--bg-panel": "#f3ede2", "--bg-surface": "#faf6ef", "--bg-elevated": "#ece3d5", "--border": "#d6cab8", "--text-main": "#2c241b", "--text-muted": "#736352", "--purple": "#b45309", "--green": "#0d9488", "--radius": "4px"}}, {"id": "apple-light", "name": "macOS Light", "cat": "Светлые", "vars": {"--bg-void": "#e5e5ea", "--bg-panel": "#f2f2f7", "--bg-surface": "#ffffff", "--bg-elevated": "#e9e9ef", "--border": "#d1d1d6", "--text-main": "#1c1c1e", "--text-muted": "#636366", "--purple": "#007aff", "--green": "#34c759", "--radius": "8px"}}, {"id": "nord-light", "name": "Nord Light", "cat": "Светлые", "vars": {"--bg-void": "#d8dee9", "--bg-panel": "#e5e9f0", "--bg-surface": "#eceff4", "--bg-elevated": "#dde3ec", "--border": "#c4cddb", "--text-main": "#2e3440", "--text-muted": "#4c566a", "--purple": "#5e81ac", "--green": "#a3be8c", "--radius": "4px"}}, {"id": "solarized-light", "name": "Solarized Light", "cat": "Светлые", "vars": {"--bg-void": "#eee8d5", "--bg-panel": "#fdf6e3", "--bg-surface": "#f5efdc", "--bg-elevated": "#e8e1cd", "--border": "#d3cbb7", "--text-main": "#073642", "--text-muted": "#586e75", "--purple": "#268bd2", "--green": "#2aa198", "--radius": "3px"}}, {"id": "catppuccin-latte", "name": "Catppuccin Latte", "cat": "Светлые", "vars": {"--bg-void": "#dce0e8", "--bg-panel": "#e6e9ef", "--bg-surface": "#eff1f5", "--bg-elevated": "#ccd0da", "--border": "#bcc0cc", "--text-main": "#4c4f69", "--text-muted": "#6c6f85", "--purple": "#8839ef", "--green": "#40a02b", "--radius": "6px"}}, {"id": "mint-daylight", "name": "Mint Daylight", "cat": "Светлые", "vars": {"--bg-void": "#dcfce7", "--bg-panel": "#ecfdf5", "--bg-surface": "#ffffff", "--bg-elevated": "#d1fae5", "--border": "#a7f3d0", "--text-main": "#064e3b", "--text-muted": "#047857", "--purple": "#059669", "--green": "#0284c7", "--radius": "6px"}}, {"id": "lavender-mist", "name": "Lavender Mist", "cat": "Светлые", "vars": {"--bg-void": "#ede9fe", "--bg-panel": "#f5f3ff", "--bg-surface": "#ffffff", "--bg-elevated": "#e4ddff", "--border": "#c4b5fd", "--text-main": "#2e1065", "--text-muted": "#6d28d9", "--purple": "#7c3aed", "--green": "#10b981", "--radius": "8px"}}, {"id": "sketchbook-cream", "name": "Sketchbook Cream", "cat": "Светлые", "vars": {"--bg-void": "#e5e0d8", "--bg-panel": "#f0ece4", "--bg-surface": "#faf8f4", "--bg-elevated": "#e8e2d8", "--border": "#cfc8bc", "--text-main": "#26231f", "--text-muted": "#6b655c", "--purple": "#4f46e5", "--green": "#16a34a", "--radius": "5px"}}, {"id": "sakura", "name": "Sakura Blossom", "cat": "Арт и Монохром", "vars": {"--bg-void": "#1a1016", "--bg-panel": "#24161e", "--bg-surface": "#2e1d27", "--bg-elevated": "#3b2532", "--border": "#4d3142", "--text-main": "#fce7f3", "--text-muted": "#f9a8d4", "--purple": "#ec4899", "--green": "#34d399", "--radius": "8px"}}, {"id": "matcha", "name": "Matcha Tea", "cat": "Арт и Монохром", "vars": {"--bg-void": "#121712", "--bg-panel": "#1a211a", "--bg-surface": "#222b22", "--bg-elevated": "#2c382c", "--border": "#394739", "--text-main": "#ecfdf5", "--text-muted": "#a7f3d0", "--purple": "#84cc16", "--green": "#10b981", "--radius": "6px"}}, {"id": "terracotta", "name": "Terracotta Clay", "cat": "Арт и Монохром", "vars": {"--bg-void": "#1a110e", "--bg-panel": "#241814", "--bg-surface": "#2e1f1a", "--bg-elevated": "#3b2822", "--border": "#4d352d", "--text-main": "#ffedd5", "--text-muted": "#fdba74", "--purple": "#ea580c", "--green": "#14b8a6", "--radius": "5px"}}, {"id": "midnight-gold", "name": "Midnight Gold", "cat": "Арт и Монохром", "vars": {"--bg-void": "#0d0c0a", "--bg-panel": "#171510", "--bg-surface": "#211e17", "--bg-elevated": "#2b271e", "--border": "#3b3528", "--text-main": "#fef3c7", "--text-muted": "#fcd34d", "--purple": "#d97706", "--green": "#10b981", "--radius": "4px"}}, {"id": "copper-bronze", "name": "Copper Bronze", "cat": "Арт и Монохром", "vars": {"--bg-void": "#14100e", "--bg-panel": "#1e1815", "--bg-surface": "#28201c", "--bg-elevated": "#332924", "--border": "#453730", "--text-main": "#fde6d8", "--text-muted": "#dba588", "--purple": "#c2410c", "--green": "#2dd4bf", "--radius": "4px"}}, {"id": "ink-mono", "name": "Ink Monochrome", "cat": "Арт и Монохром", "vars": {"--bg-void": "#0d0d0d", "--bg-panel": "#171717", "--bg-surface": "#212121", "--bg-elevated": "#2b2b2b", "--border": "#383838", "--text-main": "#f5f5f5", "--text-muted": "#a3a3a3", "--purple": "#d4d4d4", "--green": "#737373", "--radius": "2px"}}, {"id": "blueprint-cad", "name": "Blueprint CAD", "cat": "Арт и Монохром", "vars": {"--bg-void": "#071426", "--bg-panel": "#0b1e38", "--bg-surface": "#10294a", "--bg-elevated": "#163661", "--border": "#214b82", "--text-main": "#e0f2fe", "--text-muted": "#7dd3fc", "--purple": "#38bdf8", "--green": "#22d3ee", "--radius": "2px"}}, {"id": "high-contrast", "name": "High Contrast", "cat": "Арт и Монохром", "vars": {"--bg-void": "#000000", "--bg-panel": "#0a0a0a", "--bg-surface": "#141414", "--bg-elevated": "#242424", "--border": "#ffffff", "--text-main": "#ffffff", "--text-muted": "#e5e5e5", "--purple": "#facc15", "--green": "#22c55e", "--radius": "0px"}}];
   const DEFAULT_UI_CONFIG = {
     presetId: 'velora-default',
@@ -4391,7 +4498,8 @@
     glassPanels: false,
     customCss: '',
     startupBg: 'transparent',
-    startupSize: '1280x720'
+    startupSize: '1280x720',
+    autosaveIntervalSec: 30 // Интервал автосохранения в секундах (0 = выключено)
   };
 
   function hexToRgba(hex, alpha) {
@@ -4725,6 +4833,7 @@
       $('uiCustomCss').value = activeUiConfig.customCss || '';
       if ($('uiStartupBg')) $('uiStartupBg').value = activeUiConfig.startupBg || 'transparent';
       if ($('uiStartupSize')) $('uiStartupSize').value = activeUiConfig.startupSize || '1280x720';
+      if ($('uiAutosaveSec')) $('uiAutosaveSec').value = String(Number.isFinite(activeUiConfig.autosaveIntervalSec) ? activeUiConfig.autosaveIntervalSec : 30);
     }
 
     $('uiPresetSearch').addEventListener('input', renderUiPresets);
@@ -4772,6 +4881,14 @@
     $('uiCustomCss').addEventListener('input', (e) => { activeUiConfig.customCss = e.target.value; applyUiConfig(activeUiConfig); });
     if ($('uiStartupBg')) $('uiStartupBg').addEventListener('change', (e) => { activeUiConfig.startupBg = e.target.value; applyUiConfig(activeUiConfig); });
     if ($('uiStartupSize')) $('uiStartupSize').addEventListener('change', (e) => { activeUiConfig.startupSize = e.target.value; applyUiConfig(activeUiConfig); });
+    if ($('uiAutosaveSec')) $('uiAutosaveSec').addEventListener('change', (e) => {
+      activeUiConfig.autosaveIntervalSec = parseInt(e.target.value, 10) || 0;
+      applyUiConfig(activeUiConfig);
+      clearTimeout(state.autosaveTimer);
+      state.autosaveTimer = null;
+      if (state.isDirty && activeUiConfig.autosaveIntervalSec > 0) markDirty();
+      showToast(activeUiConfig.autosaveIntervalSec > 0 ? `Автосохранение: каждые ${activeUiConfig.autosaveIntervalSec} сек.` : 'Автосохранение выключено');
+    });
 
     $('btnSaveUserPreset').addEventListener('click', () => {
       const name = ($('uiSavePresetName').value || '').trim() || `Мой пресет ${userUiPresets.length + 1}`;
@@ -4838,6 +4955,7 @@
     renderUiPresets();
     syncUiCustomControls();
   }
+
 
   window.addEventListener('DOMContentLoaded', bootstrap);
 })();
