@@ -823,10 +823,12 @@
   let compositeCacheValid = false;
   let compositeCacheActiveId = null;
   let isRebuildingCache = false;
+  let rebuildPending = false;
   let offloadTimer = null;
 
   function invalidateCompositeCache() {
     compositeCacheValid = false;
+    if (isRebuildingCache) rebuildPending = true;
   }
 
   async function drawLayerToCtx(layer, targetCtx, dx = 0, dy = 0) {
@@ -919,32 +921,36 @@
   }
 
   async function rebuildCompositeCache() {
-    if (isRebuildingCache) return;
+    if (isRebuildingCache) { rebuildPending = true; return; }
     isRebuildingCache = true;
     try {
-      const w = state.project.width, h = state.project.height;
-      if (belowCacheCanvas.width !== w || belowCacheCanvas.height !== h) {
-        belowCacheCanvas.width = w; belowCacheCanvas.height = h;
-      } else belowCacheCtx.clearRect(0, 0, w, h);
+      do {
+        rebuildPending = false;
+        const w = state.project.width, h = state.project.height;
+        if (belowCacheCanvas.width !== w || belowCacheCanvas.height !== h) {
+          belowCacheCanvas.width = w; belowCacheCanvas.height = h;
+        } else belowCacheCtx.clearRect(0, 0, w, h);
 
-      if (aboveCacheCanvas.width !== w || aboveCacheCanvas.height !== h) {
-        aboveCacheCanvas.width = w; aboveCacheCanvas.height = h;
-      } else aboveCacheCtx.clearRect(0, 0, w, h);
+        if (aboveCacheCanvas.width !== w || aboveCacheCanvas.height !== h) {
+          aboveCacheCanvas.width = w; aboveCacheCanvas.height = h;
+        } else aboveCacheCtx.clearRect(0, 0, w, h);
 
-      let seenActive = false;
-      const activeId = state.activeLayerId;
-      for (const layer of state.layers) {
-        if (layer.id === activeId) { seenActive = true; continue; }
-        if (layer.type === 'folder' || !isLayerVisible(layer)) continue;
-        const tctx = seenActive ? aboveCacheCtx : belowCacheCtx;
-        tctx.save();
-        tctx.globalAlpha = getLayerEffectiveOpacity(layer);
-        tctx.globalCompositeOperation = layer.blendMode || 'source-over';
-        await drawLayerToCtx(layer, tctx);
-        tctx.restore();
-      }
-      compositeCacheValid = true;
-      compositeCacheActiveId = activeId;
+        let seenActive = false;
+        const activeId = state.activeLayerId;
+        const snapshotLayers = [...state.layers];
+        for (const layer of snapshotLayers) {
+          if (layer.id === activeId) { seenActive = true; continue; }
+          if (layer.type === 'folder' || !isLayerVisible(layer)) continue;
+          const tctx = seenActive ? aboveCacheCtx : belowCacheCtx;
+          tctx.save();
+          tctx.globalAlpha = getLayerEffectiveOpacity(layer);
+          tctx.globalCompositeOperation = layer.blendMode || 'source-over';
+          await drawLayerToCtx(layer, tctx);
+          tctx.restore();
+        }
+        compositeCacheValid = !rebuildPending;
+        compositeCacheActiveId = activeId;
+      } while (rebuildPending);
     } finally {
       isRebuildingCache = false;
     }
@@ -1798,7 +1804,13 @@
     }
   }
 
-  function encodeLayerToHistoryEntry(l, prevEntry, forceEncode) {
+  function safeDeleteHistBlob(diskKey) {
+    if (!diskKey) return;
+    const stillUsed = state.history.some((snap) => snap.layers?.some((sl) => sl.diskKey === diskKey));
+    if (!stillUsed) DiskCache.deleteHistBlob(diskKey);
+  }
+
+  function encodeLayerToHistoryEntry(l, prevEntry, forceEncode, actionLabel = '') {
     const base = {
       id: l.id, name: l.name, type: l.type || 'layer', parentId: l.parentId || null, collapsed: !!l.collapsed,
       visible: l.visible, opacity: l.opacity, blendMode: l.blendMode, x: l.x || 0, y: l.y || 0,
@@ -1821,7 +1833,7 @@
     const hasContent = canvasHasContent(l.canvas);
     const prevGood = lastKnownGoodBlobs.get(l.id);
     // Если слой внезапно стал пустым, но раньше на нём был рисунок и это не явная очистка — не затираем бэкап!
-    if (!hasContent && prevGood && prevGood.hasContent && prevEntry && prevEntry.label !== 'Очистка') {
+    if (!hasContent && prevGood && prevGood.hasContent && actionLabel !== 'Очистка') {
       base.blob = prevGood.blob || null;
       base.diskKey = prevGood.diskKey || null;
       return base;
@@ -1869,7 +1881,7 @@
       layers: state.layers.map((l) => {
         const prev = prevMap.get(l.id);
         const force = allChanged || !prev || l.id === state.activeLayerId;
-        return encodeLayerToHistoryEntry(l, prev, force);
+        return encodeLayerToHistoryEntry(l, prev, force, label);
       })
     };
   }
@@ -1877,13 +1889,13 @@
   function pushHistory(label = 'Действие') {
     if (state.historyIndex < state.history.length - 1) {
       const dropped = state.history.slice(state.historyIndex + 1);
-      dropped.forEach((s) => s.layers?.forEach((sl) => { freeCanvasMemory(sl._tempCanvas); if (sl.diskKey) DiskCache.deleteHistBlob(sl.diskKey); }));
       state.history = state.history.slice(0, state.historyIndex + 1);
+      dropped.forEach((s) => s.layers?.forEach((sl) => { freeCanvasMemory(sl._tempCanvas); if (sl.diskKey) safeDeleteHistBlob(sl.diskKey); }));
     }
     state.history.push(captureSnapshot(label));
     if (state.history.length > state.maxHistory) {
       const old = state.history.shift();
-      old?.layers?.forEach((sl) => { freeCanvasMemory(sl._tempCanvas); if (sl.diskKey) DiskCache.deleteHistBlob(sl.diskKey); });
+      old?.layers?.forEach((sl) => { freeCanvasMemory(sl._tempCanvas); if (sl.diskKey) safeDeleteHistBlob(sl.diskKey); });
     }
     state.historyIndex = state.history.length - 1;
     updateHistoryStatus();
@@ -1898,36 +1910,62 @@
 
       const restored = [];
       lastKnownGoodBlobs.clear();
-      for (const l of snap.layers) {
-        const c = document.createElement('canvas');
-        c.width = l.width || (l.type === 'folder' ? 1 : state.project.width);
-        c.height = l.height || (l.type === 'folder' ? 1 : state.project.height);
-        const ctx = c.getContext('2d');
+      const totalSnap = snap.layers.length;
+      for (let idx = 0; idx < totalSnap; idx++) {
+        const l = snap.layers[idx];
+        const isFolder = (l.type || 'layer') === 'folder';
+        const keepOnGpu = isFolder || (l.id === snap.activeLayerId) || (idx >= totalSnap - MAX_GPU_LAYERS);
         let usedBlob = l.blob || null;
-        if (l.type !== 'folder') {
+        if (!isFolder && !usedBlob && l.diskKey) {
+          usedBlob = await DiskCache.readHistBlob(l.diskKey);
+        }
+        if (!isFolder && !usedBlob && l._tempCanvas) {
+          usedBlob = await canvasToBlob(l._tempCanvas, 'image/png');
+        }
+
+        const c = document.createElement('canvas');
+        const lw = l.width || state.project.width;
+        const lh = l.height || state.project.height;
+        let ctx = null;
+        let thumbCanvas = null;
+        let offloaded = false;
+
+        if (isFolder) {
+          c.width = 1; c.height = 1; ctx = c.getContext('2d');
+        } else if (keepOnGpu) {
+          c.width = lw; c.height = lh; ctx = c.getContext('2d');
           if (l._tempCanvas) ctx.drawImage(l._tempCanvas, 0, 0);
           else if (usedBlob) await drawBlobToCtx(usedBlob, ctx);
-          else if (l.diskKey) {
-            usedBlob = await DiskCache.readHistBlob(l.diskKey);
-            if (usedBlob) await drawBlobToCtx(usedBlob, ctx);
+          lastKnownGoodBlobs.set(l.id, { blob: usedBlob, diskKey: l.diskKey || null, width: lw, height: lh, hasContent: canvasHasContent(c) });
+        } else {
+          c.width = 0; c.height = 0;
+          offloaded = true;
+          if (usedBlob) {
+            thumbCanvas = document.createElement('canvas');
+            thumbCanvas.width = 64; thumbCanvas.height = 48;
+            if (typeof createImageBitmap === 'function') {
+              const bmp = await createImageBitmap(usedBlob);
+              thumbCanvas.getContext('2d').drawImage(bmp, 0, 0, 64, 48);
+              bmp.close?.();
+            }
           }
-          lastKnownGoodBlobs.set(l.id, {
-            blob: usedBlob,
-            width: c.width,
-            height: c.height,
-            hasContent: canvasHasContent(c)
-          });
+          lastKnownGoodBlobs.set(l.id, { blob: usedBlob, diskKey: l.diskKey || null, width: lw, height: lh, hasContent: !!usedBlob });
         }
+
         restored.push({
           id: l.id, name: l.name, type: l.type || 'layer', parentId: l.parentId || null, collapsed: !!l.collapsed,
-          visible: l.visible, opacity: l.opacity, blendMode: l.blendMode, x: l.x || 0, y: l.y || 0, canvas: c, ctx
+          visible: l.visible, opacity: l.opacity, blendMode: l.blendMode, x: l.x || 0, y: l.y || 0,
+          canvas: c, ctx, _offloaded: offloaded, _ramBlob: usedBlob, _width: lw, _height: lh, _thumbCanvas: thumbCanvas
         });
       }
       oldLayers.forEach((ol) => freeCanvasMemory(ol.canvas));
       state.layers = restored;
       state.activeLayerId = snap.activeLayerId;
       state.selectedLayerIds = snap.selectedLayerIds ? [...snap.selectedLayerIds] : [snap.activeLayerId];
-      renderLayersUI(); scheduleComposite(); markDirty();
+      renderLayersUI();
+      await rebuildCompositeCache();
+      scheduleComposite();
+      markDirty();
     } finally {
       isRestoringHistory = false;
     }
@@ -3669,7 +3707,7 @@
     state.layers = loadedLayers.length ? loadedLayers : [createLayerObject('Слой 1', state.project.width, state.project.height)];
     state.activeLayerId = (data.activeLayerId && state.layers.some(l => l.id === data.activeLayerId)) ? data.activeLayerId : state.layers[state.layers.length - 1].id;
     lastKnownGoodBlobs.clear(); clearSelection(); state.history = []; state.historyIndex = -1;
-    pushHistory('Открыт'); renderLayersUI(); zoomToFit(); scheduleComposite();
+    pushHistory('Открыт'); renderLayersUI(); await rebuildCompositeCache(); zoomToFit(); scheduleComposite();
     await Storage.setSetting('lastProjectId', state.project.id);
   }
 
