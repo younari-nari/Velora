@@ -814,6 +814,142 @@
   const strokeCtx = strokeCanvas.getContext('2d');
   let isDrawingStroke = false;
 
+  // === ДВИЖОК ЭКОНОМИИ ВИДЕОПАМЯТИ (ДЛЯ 100+ СЛОЁВ НА CHROMEBOOK) ===
+  const MAX_GPU_LAYERS = 5; // На GPU держим только активный + 4 недавних слоя, остальные сжимаем в ОЗУ
+  const belowCacheCanvas = document.createElement('canvas');
+  const belowCacheCtx = belowCacheCanvas.getContext('2d');
+  const aboveCacheCanvas = document.createElement('canvas');
+  const aboveCacheCtx = aboveCacheCanvas.getContext('2d');
+  let compositeCacheValid = false;
+  let compositeCacheActiveId = null;
+  let isRebuildingCache = false;
+  let offloadTimer = null;
+
+  function invalidateCompositeCache() {
+    compositeCacheValid = false;
+  }
+
+  async function drawLayerToCtx(layer, targetCtx, dx = 0, dy = 0) {
+    if (!layer || layer.type === 'folder') return;
+    if (!layer._offloaded && layer.canvas && layer.canvas.width > 0) {
+      targetCtx.drawImage(layer.canvas, (layer.x || 0) + dx, (layer.y || 0) + dy);
+    } else if (layer._ramBlob) {
+      if (typeof createImageBitmap === 'function') {
+        const bmp = await createImageBitmap(layer._ramBlob);
+        targetCtx.drawImage(bmp, (layer.x || 0) + dx, (layer.y || 0) + dy);
+        bmp.close?.();
+      } else {
+        const url = URL.createObjectURL(layer._ramBlob);
+        try {
+          const img = await loadImageFromUrl(url);
+          targetCtx.drawImage(img, (layer.x || 0) + dx, (layer.y || 0) + dy);
+        } finally { URL.revokeObjectURL(url); }
+      }
+    }
+  }
+
+  function saveLayerThumb(layer) {
+    if (!layer || layer.type === 'folder' || layer._offloaded || !layer.canvas || layer.canvas.width < 1) return;
+    if (!layer._thumbCanvas) {
+      layer._thumbCanvas = document.createElement('canvas');
+      layer._thumbCanvas.width = 64;
+      layer._thumbCanvas.height = 48;
+    }
+    const tctx = layer._thumbCanvas.getContext('2d');
+    tctx.clearRect(0, 0, 64, 48);
+    tctx.drawImage(layer.canvas, 0, 0, 64, 48);
+  }
+
+  async function offloadLayer(layer) {
+    if (!layer || layer.type === 'folder' || layer._offloaded) return;
+    if (layer.id === state.activeLayerId) return;
+    if (state.transform.active && state.transform.layerId === layer.id) return;
+    if (!layer.canvas || layer.canvas.width < 1) return;
+
+    saveLayerThumb(layer);
+    const w = layer.canvas.width, h = layer.canvas.height;
+    const blob = await canvasToBlob(layer.canvas, 'image/png');
+    if (!blob) return;
+    // Перепроверяем после await, вдруг пользователь переключился на этот слой
+    if (layer.id === state.activeLayerId) return;
+    layer._ramBlob = blob;
+    layer._width = w;
+    layer._height = h;
+    layer._offloaded = true;
+    freeCanvasMemory(layer.canvas);
+  }
+
+  async function hydrateLayer(layer) {
+    if (!layer || layer.type === 'folder') return layer;
+    layer._lastUsedAt = Date.now();
+    if (!layer._offloaded && layer.canvas && layer.canvas.width > 0) return layer;
+    const w = layer._width || state.project.width;
+    const h = layer._height || state.project.height;
+    if (!layer.canvas) layer.canvas = document.createElement('canvas');
+    layer.canvas.width = w;
+    layer.canvas.height = h;
+    layer.ctx = layer.canvas.getContext('2d');
+    if (layer._ramBlob) {
+      await drawBlobToCtx(layer._ramBlob, layer.ctx);
+    }
+    layer._offloaded = false;
+    return layer;
+  }
+
+  function scheduleOffloadInactiveLayers() {
+    clearTimeout(offloadTimer);
+    offloadTimer = setTimeout(async () => {
+      if (isDrawingStroke || isRestoringHistory || isSavingToDb) {
+        scheduleOffloadInactiveLayers();
+        return;
+      }
+      const hydrated = state.layers.filter((l) => l.type !== 'folder' && !l._offloaded && l.canvas && l.canvas.width > 0);
+      if (hydrated.length <= MAX_GPU_LAYERS) return;
+      const candidates = hydrated
+        .filter((l) => l.id !== state.activeLayerId && !(state.transform.active && state.transform.layerId === l.id))
+        .sort((a, b) => (a._lastUsedAt || 0) - (b._lastUsedAt || 0));
+      let toOffload = hydrated.length - MAX_GPU_LAYERS;
+      for (const c of candidates) {
+        if (toOffload <= 0) break;
+        await offloadLayer(c);
+        toOffload--;
+        await new Promise((r) => setTimeout(r, 0));
+      }
+    }, 500);
+  }
+
+  async function rebuildCompositeCache() {
+    if (isRebuildingCache) return;
+    isRebuildingCache = true;
+    try {
+      const w = state.project.width, h = state.project.height;
+      if (belowCacheCanvas.width !== w || belowCacheCanvas.height !== h) {
+        belowCacheCanvas.width = w; belowCacheCanvas.height = h;
+      } else belowCacheCtx.clearRect(0, 0, w, h);
+
+      if (aboveCacheCanvas.width !== w || aboveCacheCanvas.height !== h) {
+        aboveCacheCanvas.width = w; aboveCacheCanvas.height = h;
+      } else aboveCacheCtx.clearRect(0, 0, w, h);
+
+      let seenActive = false;
+      const activeId = state.activeLayerId;
+      for (const layer of state.layers) {
+        if (layer.id === activeId) { seenActive = true; continue; }
+        if (layer.type === 'folder' || !isLayerVisible(layer)) continue;
+        const tctx = seenActive ? aboveCacheCtx : belowCacheCtx;
+        tctx.save();
+        tctx.globalAlpha = getLayerEffectiveOpacity(layer);
+        tctx.globalCompositeOperation = layer.blendMode || 'source-over';
+        await drawLayerToCtx(layer, tctx);
+        tctx.restore();
+      }
+      compositeCacheValid = true;
+      compositeCacheActiveId = activeId;
+    } finally {
+      isRebuildingCache = false;
+    }
+  }
+
   function scheduleComposite() {
     if (!state.needsComposite) {
       state.needsComposite = true;
@@ -824,9 +960,44 @@
   function compositeAll() {
     state.needsComposite = false;
     const w = state.project.width, h = state.project.height;
+    const hasOffloadedVisible = state.layers.some((l) => l.id !== state.activeLayerId && l.type !== 'folder' && l._offloaded && isLayerVisible(l));
+
+    if (compositeCacheValid && compositeCacheActiveId === state.activeLayerId) {
+      displayCtx.clearRect(0, 0, w, h);
+      displayCtx.drawImage(belowCacheCanvas, 0, 0);
+      const active = getActiveLayer();
+      if (active && active.type !== 'folder' && isLayerVisible(active)) {
+        displayCtx.save();
+        displayCtx.globalAlpha = getLayerEffectiveOpacity(active);
+        displayCtx.globalCompositeOperation = active.blendMode || 'source-over';
+        if (state.transform.active && active.id === state.transform.layerId && state.transform.origCanvas) {
+          const t = state.transform;
+          displayCtx.translate(t.cx, t.cy);
+          displayCtx.rotate(t.angle);
+          displayCtx.scale(t.scaleX, t.scaleY);
+          displayCtx.drawImage(t.origCanvas, -t.w / 2, -t.h / 2);
+        } else if (!active._offloaded && active.canvas.width > 0) {
+          displayCtx.drawImage(active.canvas, active.x || 0, active.y || 0);
+        }
+        if (isDrawingStroke && ['brush', 'pencil', 'mixerBrush'].includes(state.tool)) {
+          displayCtx.globalAlpha = active.opacity * (state.brush.opacity / 100);
+          displayCtx.drawImage(strokeCanvas, 0, 0);
+        }
+        displayCtx.restore();
+      }
+      displayCtx.drawImage(aboveCacheCanvas, 0, 0);
+      return;
+    }
+
+    if (hasOffloadedVisible) {
+      rebuildCompositeCache().then(() => scheduleComposite());
+      return;
+    }
+
+    // Быстрый синхронный путь, если все видимые слои сейчас на GPU
     displayCtx.clearRect(0, 0, w, h);
     for (const layer of state.layers) {
-      if (layer.type === 'folder' || !isLayerVisible(layer)) continue;
+      if (layer.type === 'folder' || !isLayerVisible(layer) || layer._offloaded) continue;
       displayCtx.save();
       displayCtx.globalAlpha = getLayerEffectiveOpacity(layer);
       displayCtx.globalCompositeOperation = layer.blendMode || 'source-over';
@@ -1015,6 +1186,7 @@
   }
 
   function renderLayersUI() {
+    invalidateCompositeCache();
     const list = $('layersList');
     if (!list) return;
     list.innerHTML = '';
@@ -1072,7 +1244,11 @@
       } else {
         thumbEl = document.createElement('canvas');
         thumbEl.className = 'layer-thumb'; thumbEl.width = 64; thumbEl.height = 48;
-        thumbEl.getContext('2d').drawImage(layer.canvas, 0, 0, 64, 48);
+        if (layer._offloaded && layer._thumbCanvas) {
+          thumbEl.getContext('2d').drawImage(layer._thumbCanvas, 0, 0, 64, 48);
+        } else if (layer.canvas && layer.canvas.width > 0) {
+          thumbEl.getContext('2d').drawImage(layer.canvas, 0, 0, 64, 48);
+        }
       }
 
       const info = document.createElement('div'); info.className = 'layer-info';
@@ -1159,18 +1335,18 @@
           if (idxA >= 0 && idxB >= 0) {
             const lo = Math.min(idxA, idxB), hi = Math.max(idxA, idxB);
             state.selectedLayerIds = visibleOrder.slice(lo, hi + 1);
-            state.activeLayerId = layer.id;
+            state.activeLayerId = layer.id; if (layer.type !== 'folder') { hydrateLayer(layer).then(() => { invalidateCompositeCache(); scheduleComposite(); }); scheduleOffloadInactiveLayers(); }
           }
         } else if (e.ctrlKey || e.metaKey) {
           const cur = new Set(getSelectedLayerSet());
           if (cur.has(layer.id) && cur.size > 1) cur.delete(layer.id);
           else cur.add(layer.id);
           state.selectedLayerIds = Array.from(cur);
-          state.activeLayerId = layer.id;
+          state.activeLayerId = layer.id; if (layer.type !== 'folder') { hydrateLayer(layer).then(() => { invalidateCompositeCache(); scheduleComposite(); }); scheduleOffloadInactiveLayers(); }
           state.layerSelectionAnchorId = layer.id;
         } else {
           state.selectedLayerIds = [layer.id];
-          state.activeLayerId = layer.id;
+          state.activeLayerId = layer.id; if (layer.type !== 'folder') { hydrateLayer(layer).then(() => { invalidateCompositeCache(); scheduleComposite(); }); scheduleOffloadInactiveLayers(); }
           state.layerSelectionAnchorId = layer.id;
         }
         syncLayerControls();
@@ -1283,10 +1459,10 @@
     const activeIdx = state.layers.findIndex((l) => l.id === state.activeLayerId);
     const insertIdx = active?.type === 'folder' ? Math.max(0, activeIdx) : (activeIdx >= 0 ? activeIdx + 1 : state.layers.length);
     state.layers.splice(insertIdx, 0, layer);
-    state.activeLayerId = layer.id;
+    state.activeLayerId = layer.id; if (layer.type !== 'folder') { hydrateLayer(layer).then(() => { invalidateCompositeCache(); scheduleComposite(); }); scheduleOffloadInactiveLayers(); }
     state.selectedLayerIds = [layer.id];
     state.layerSelectionAnchorId = layer.id;
-    pushHistory('Новый слой'); renderLayersUI(); scheduleComposite(); markDirty();
+    pushHistory('Новый слой'); renderLayersUI(); scheduleComposite(); markDirty(); scheduleOffloadInactiveLayers();
     return layer;
   }
 
@@ -1338,9 +1514,10 @@
     pushHistory('Группировка в папку'); renderLayersUI(); scheduleComposite(); markDirty();
   }
 
-  function duplicateActiveLayer() {
+  async function duplicateActiveLayer() {
     if (state.transform.active) applyFreeTransform();
     const active = getActiveLayer(); if (!active) return;
+    if (active._offloaded && active._ramBlob) await hydrateLayer(active);
     const copy = createLayerObject(active.name + ' копия', state.project.width, state.project.height, null, active.type || 'layer');
     copy.opacity = active.opacity; copy.blendMode = active.blendMode; copy.visible = active.visible; copy.parentId = active.parentId || null;
     if (copy.type !== 'folder') copy.ctx.drawImage(active.canvas, 0, 0);
@@ -1348,6 +1525,7 @@
     state.activeLayerId = copy.id;
     state.selectedLayerIds = [copy.id];
     pushHistory('Дубликат слоя'); renderLayersUI(); scheduleComposite(); markDirty();
+    scheduleOffloadInactiveLayers();
   }
 
   function deleteActiveLayer() {
@@ -1377,25 +1555,29 @@
     pushHistory('Порядок слоёв'); renderLayersUI(); scheduleComposite(); markDirty();
   }
 
-  function mergeLayerDown() {
+  async function mergeLayerDown() {
     if (state.transform.active) applyFreeTransform();
     const idx = state.layers.findIndex((l) => l.id === state.activeLayerId);
     if (idx <= 0) { showToast('Нет нижнего слоя', true); return; }
     const top = state.layers[idx], bottom = state.layers[idx - 1];
     if (top.type === 'folder' || bottom.type === 'folder') { showToast('Выберите обычный слой над другим слоем', true); return; }
+    await hydrateLayer(top);
+    await hydrateLayer(bottom);
     bottom.ctx.save(); bottom.ctx.globalAlpha = top.opacity; bottom.ctx.globalCompositeOperation = top.blendMode || 'source-over';
     bottom.ctx.drawImage(top.canvas, (top.x || 0) - (bottom.x || 0), (top.y || 0) - (bottom.y || 0)); bottom.ctx.restore();
+    freeCanvasMemory(top.canvas);
     state.layers.splice(idx, 1); state.activeLayerId = bottom.id; state.selectedLayerIds = [bottom.id];
     pushHistory('Объединение'); renderLayersUI(); scheduleComposite(); markDirty();
   }
 
-  function flattenAllLayers() {
+  async function flattenAllLayers() {
     if (state.transform.active) applyFreeTransform();
     const merged = createLayerObject('Фон', state.project.width, state.project.height);
     for (const l of state.layers) {
       if (l.type === 'folder' || !isLayerVisible(l)) continue;
       merged.ctx.save(); merged.ctx.globalAlpha = getLayerEffectiveOpacity(l); merged.ctx.globalCompositeOperation = l.blendMode || 'source-over';
-      merged.ctx.drawImage(l.canvas, l.x || 0, l.y || 0); merged.ctx.restore();
+      await drawLayerToCtx(l, merged.ctx); merged.ctx.restore();
+      if (l.canvas) freeCanvasMemory(l.canvas);
     }
     state.layers = [merged]; state.activeLayerId = merged.id; state.selectedLayerIds = [merged.id];
     pushHistory('Сведение'); renderLayersUI(); scheduleComposite(); markDirty();
@@ -1623,6 +1805,12 @@
       width: l.canvas.width, height: l.canvas.height, blob: null, _tempCanvas: null
     };
     if (base.type === 'folder') return base;
+    if (l._offloaded && l._ramBlob) {
+      base.blob = l._ramBlob;
+      base.width = l._width || state.project.width;
+      base.height = l._height || state.project.height;
+      return base;
+    }
 
     if (!forceEncode && prevEntry && (prevEntry.blob || prevEntry.diskKey) && prevEntry.width === base.width && prevEntry.height === base.height) {
       base.blob = prevEntry.blob || null;
@@ -1750,7 +1938,7 @@
     if (isRecoveringGpu || isRestoringHistory || isDrawingStroke || !state.layers.length) return false;
     const broken = [];
     for (const l of state.layers) {
-      if (l.type === 'folder') continue;
+      if (l.type === 'folder' || l._offloaded) continue;
       const backup = lastKnownGoodBlobs.get(l.id);
       if (backup && backup.hasContent && !canvasHasContent(l.canvas)) {
         broken.push({ layer: l, backup });
@@ -2790,6 +2978,7 @@
 
     if (state.tool === 'move') {
       const active = getActiveLayer(); if (!active || active.type === 'folder') { showToast('Выберите обычный слой (не папку)', true); return; }
+    if (active._offloaded) { hydrateLayer(active).then(() => { invalidateCompositeCache(); scheduleComposite(); }); showToast('Загрузка слоя...'); return; }
       moveStart = pt;
       moveStartLayerPos = { x: active.x || 0, y: active.y || 0 };
       moveLayerSnapshot = true; isDrawingStroke = true; return;
@@ -3390,11 +3579,14 @@
       if (l.type !== 'folder') {
         if (l._cachedDataUrl) {
           dataUrl = l._cachedDataUrl;
+        } else if (l._offloaded && l._ramBlob) {
+          dataUrl = await blobToDataUrl(l._ramBlob);
+          l._cachedDataUrl = dataUrl;
         } else {
           const b = await canvasToBlob(l.canvas, 'image/png');
           dataUrl = b ? await blobToDataUrl(b) : '';
           l._cachedDataUrl = dataUrl;
-          await new Promise((r) => setTimeout(r, 0)); // Yield to UI thread to prevent freezes
+          await new Promise((r) => setTimeout(r, 0)); // Не блокируем интерфейс при сохранении
         }
       }
       layersData.push({
@@ -3420,7 +3612,7 @@
       await checkAndRecoverGpuWipe();
       // Защита: не сохраняем проект, если слои внезапно пустые (сбой GPU), а в резервной копии они непустые
       const wipedLayer = state.layers.find((l) => {
-        if (l.type === 'folder') return false;
+        if (l.type === 'folder' || l._offloaded) return false;
         const b = lastKnownGoodBlobs.get(l.id);
         return b && b.hasContent && !canvasHasContent(l.canvas);
       });
@@ -3445,11 +3637,33 @@
     state.project = { id: data.id || uid(), name: data.name || 'Проект', width: data.width || 1280, height: data.height || 720, dpi: data.dpi || 300 };
     $('projectTitleInput').value = state.project.name; setCanvasDimensions(state.project.width, state.project.height);
     const loadedLayers = [];
-    for (const l of (data.layers || [])) {
-      const layerObj = createLayerObject(l.name, l.width || state.project.width, l.height || state.project.height, null, l.type || 'layer');
+    const rawLayers = data.layers || [];
+    const keepHydratedCount = MAX_GPU_LAYERS;
+    for (let idx = 0; idx < rawLayers.length; idx++) {
+      const l = rawLayers[idx];
+      const isFolder = (l.type || 'layer') === 'folder';
+      const isRecentOrActive = (l.id === data.activeLayerId) || (idx >= rawLayers.length - keepHydratedCount);
+      const layerObj = createLayerObject(l.name, isFolder || !isRecentOrActive ? 1 : (l.width || state.project.width), isFolder || !isRecentOrActive ? 1 : (l.height || state.project.height), null, l.type || 'layer');
       layerObj.id = l.id || uid(); layerObj.parentId = l.parentId || null; layerObj.collapsed = !!l.collapsed; layerObj.visible = l.visible !== false; layerObj.x = l.x || 0; layerObj.y = l.y || 0;
       layerObj.opacity = typeof l.opacity === 'number' ? l.opacity : 1; layerObj.blendMode = l.blendMode || 'source-over';
-      if (l.dataUrl) { const img = await loadImageFromUrl(l.dataUrl); layerObj.ctx.drawImage(img, 0, 0); layerObj._cachedDataUrl = l.dataUrl; }
+      if (!isFolder && l.dataUrl) {
+        layerObj._cachedDataUrl = l.dataUrl;
+        if (isRecentOrActive) {
+          const img = await loadImageFromUrl(l.dataUrl);
+          layerObj.ctx.drawImage(img, 0, 0);
+        } else {
+          const res = await fetch(l.dataUrl);
+          layerObj._ramBlob = await res.blob();
+          layerObj._width = l.width || state.project.width;
+          layerObj._height = l.height || state.project.height;
+          layerObj._offloaded = true;
+          freeCanvasMemory(layerObj.canvas);
+          const img = await loadImageFromUrl(l.dataUrl);
+          layerObj._thumbCanvas = document.createElement('canvas');
+          layerObj._thumbCanvas.width = 64; layerObj._thumbCanvas.height = 48;
+          layerObj._thumbCanvas.getContext('2d').drawImage(img, 0, 0, 64, 48);
+        }
+      }
       loadedLayers.push(layerObj);
     }
     state.layers = loadedLayers.length ? loadedLayers : [createLayerObject('Слой 1', state.project.width, state.project.height)];
@@ -3460,7 +3674,8 @@
   }
 
   async function exportChromaFile() {
-    downloadBlob(new Blob([JSON.stringify(serializeProjectObj())], { type: 'application/json' }), `${state.project.name}.velora`);
+    const projData = await serializeProjectObjAsync();
+    downloadBlob(new Blob([JSON.stringify(projData)], { type: 'application/json' }), `${state.project.name}.velora`);
     showToast('Проект (.velora) скачан');
   }
 
@@ -3475,7 +3690,8 @@
     let stackXml = '';
     for (let i = state.layers.length - 1; i >= 0; i--) {
       const l = state.layers[i]; if (l.type === 'folder') continue; const fname = `data/layer_${i}.png`;
-      entries.push({ name: fname, data: new Uint8Array(await (await canvasToBlob(l.canvas, 'image/png')).arrayBuffer()) });
+      const oraBlob = (l._offloaded && l._ramBlob) ? l._ramBlob : await canvasToBlob(l.canvas, 'image/png');
+      entries.push({ name: fname, data: new Uint8Array(await oraBlob.arrayBuffer()) });
       const safeName = l.name.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;');
       stackXml += `    <layer name="${safeName}" src="${fname}" x="0" y="0" opacity="${l.opacity.toFixed(3)}" visibility="${l.visible ? 'visible' : 'hidden'}" composite-op="${blendToOra[l.blendMode] || 'svg:src-over'}" />\n`;
     }
@@ -3553,7 +3769,7 @@
     const idx = Math.min(state.layers.length, Math.max(0, state.activeLayerIndex + 1));
     state.layers.splice(idx, 0, layer);
     state.activeLayerIndex = idx;
-    state.activeLayerId = layer.id;
+    state.activeLayerId = layer.id; if (layer.type !== 'folder') { hydrateLayer(layer).then(() => { invalidateCompositeCache(); scheduleComposite(); }); scheduleOffloadInactiveLayers(); }
     const fitScale = Math.min(1, pw / Math.max(1, sw), ph / Math.max(1, sh));
     pushHistory('Импорт слоя'); renderLayersUI(); scheduleComposite(); markDirty();
     startFreeTransform(fitScale);
