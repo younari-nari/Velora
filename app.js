@@ -1484,14 +1484,12 @@
       } catch {}
     }
 
-    async function rotateAndWriteSaves(dir, basePrefix, jsonStr, forceBackup) {
+    async function rotateAndWriteSaves(dir, basePrefix, jsonStr, shouldRotate) {
       const mainName = `${basePrefix}autosave.velora`;
       const b1 = `${basePrefix}backup_1.velora`;
       const b2 = `${basePrefix}backup_2.velora`;
       const b3 = `${basePrefix}backup_3.velora`;
 
-      const now = Date.now();
-      const shouldRotate = forceBackup || (now - lastBackupAt >= BACKUP_INTERVAL_MS);
       if (shouldRotate) {
         const prevMain = await readFileFromDir(dir, mainName);
         if (prevMain && prevMain.size > 20) {
@@ -1500,7 +1498,6 @@
           const prevB1 = await readFileFromDir(dir, b1);
           if (prevB1) await writeFileToDir(dir, b2, prevB1);
           await writeFileToDir(dir, b1, prevMain);
-          lastBackupAt = now;
         }
       }
       await writeFileToDir(dir, mainName, jsonStr);
@@ -1509,23 +1506,26 @@
     async function saveProjectFiles(projectId, projectName, dataObj, forceBackup = false) {
       const jsonStr = JSON.stringify(dataObj);
       const safeName = (projectName || 'project').replace(/[^\w\-\u0400-\u04FF]+/g, '_');
+      const now = Date.now();
+      const shouldRotate = forceBackup || (now - lastBackupAt >= BACKUP_INTERVAL_MS);
 
-      // 1. Always save 1 autosave + 3 rotating backups to OPFS disk
+      // 1. Всегда сохраняем 1 автосейв + 3 ротируемых бэкапа в OPFS
       const root = await ensureOpfs();
       if (root) {
         try {
           const dir = await getSubDir(root, ['velora_saves', projectId]);
-          await rotateAndWriteSaves(dir, '', jsonStr, forceBackup);
+          await rotateAndWriteSaves(dir, '', jsonStr, shouldRotate);
         } catch {}
       }
 
-      // 2. If user connected a real folder on Chromebook/Desktop, sync 1 autosave + 3 backups there too
+      // 2. Если подключена реальная папка на Chromebook — синхронизируем туда же
       if (userDirHandle) {
         try {
           const sub = await getSubDir(userDirHandle, [safeName]);
-          await rotateAndWriteSaves(sub, safeName + '_', jsonStr, forceBackup);
+          await rotateAndWriteSaves(sub, safeName + '_', jsonStr, shouldRotate);
         } catch {}
       }
+      if (shouldRotate) lastBackupAt = now;
     }
 
     async function listBackups(projectId) {
@@ -1576,17 +1576,17 @@
      8. ИСТОРИЯ ОТМЕНЫ (OPFS) И ЗАЩИТА ОТ СБРОСА GPU
   ========================================================= */
   const _probeCanvas = document.createElement('canvas');
-  _probeCanvas.width = 16; _probeCanvas.height = 16;
+  _probeCanvas.width = 64; _probeCanvas.height = 64;
   const _probeCtx = _probeCanvas.getContext('2d', { willReadFrequently: true });
-  const lastKnownGoodBlobs = new Map(); // layerId -> { blob, width, height, hasContent }
+  const lastKnownGoodBlobs = new Map(); // layerId -> { blob, diskKey, width, height, hasContent }
   let isRestoringHistory = false;
 
   function canvasHasContent(canvas) {
     if (!canvas || canvas.width < 1 || canvas.height < 1) return false;
     try {
-      _probeCtx.clearRect(0, 0, 16, 16);
-      _probeCtx.drawImage(canvas, 0, 0, 16, 16);
-      const d = _probeCtx.getImageData(0, 0, 16, 16).data;
+      _probeCtx.clearRect(0, 0, 64, 64);
+      _probeCtx.drawImage(canvas, 0, 0, 64, 64);
+      const d = _probeCtx.getImageData(0, 0, 64, 64).data;
       for (let i = 3; i < d.length; i += 4) {
         if (d[i] > 0) return true;
       }
@@ -1624,19 +1624,27 @@
     };
     if (base.type === 'folder') return base;
 
-    if (!forceEncode && prevEntry && prevEntry.blob && prevEntry.width === base.width && prevEntry.height === base.height) {
-      base.blob = prevEntry.blob;
+    if (!forceEncode && prevEntry && (prevEntry.blob || prevEntry.diskKey) && prevEntry.width === base.width && prevEntry.height === base.height) {
+      base.blob = prevEntry.blob || null;
+      base.diskKey = prevEntry.diskKey || null;
       return base;
     }
 
-    // Keep temporary canvas only until async PNG Blob compression completes (~15ms), then free GPU backing store
+    const hasContent = canvasHasContent(l.canvas);
+    const prevGood = lastKnownGoodBlobs.get(l.id);
+    // Если слой внезапно стал пустым, но раньше на нём был рисунок и это не явная очистка — не затираем бэкап!
+    if (!hasContent && prevGood && prevGood.hasContent && prevEntry && prevEntry.label !== 'Очистка') {
+      base.blob = prevGood.blob || null;
+      base.diskKey = prevGood.diskKey || null;
+      return base;
+    }
+
     const c = document.createElement('canvas');
     c.width = l.canvas.width; c.height = l.canvas.height;
     c.getContext('2d').drawImage(l.canvas, 0, 0);
     base._tempCanvas = c;
-    const hasContent = canvasHasContent(l.canvas);
     if (!hasContent) {
-      lastKnownGoodBlobs.set(l.id, { blob: null, width: base.width, height: base.height, hasContent: false });
+      lastKnownGoodBlobs.set(l.id, { blob: null, diskKey: null, width: base.width, height: base.height, hasContent: false });
     }
 
     const compressEntry = () => {
@@ -1644,9 +1652,9 @@
       if (!base._tempCanvas) return;
       base._tempCanvas.toBlob(async (blob) => {
         if (blob) {
-          lastKnownGoodBlobs.set(l.id, { blob, width: base.width, height: base.height, hasContent });
           const dKey = `${state.project.id}_${l.id}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
           const ok = await DiskCache.writeHistBlob(dKey, blob);
+          lastKnownGoodBlobs.set(l.id, { blob, diskKey: ok ? dKey : null, width: base.width, height: base.height, hasContent });
           if (ok) { base.diskKey = dKey; base.blob = null; }
           else { base.blob = blob; }
         }
@@ -1656,7 +1664,7 @@
         }
       }, 'image/png');
     };
-    setTimeout(compressEntry, 200);
+    setTimeout(compressEntry, 150);
 
     return base;
   }
@@ -1753,11 +1761,15 @@
     isRecoveringGpu = true;
     try {
       for (const { layer, backup } of broken) {
+        let blob = backup.blob;
+        if (!blob && backup.diskKey) blob = await DiskCache.readHistBlob(backup.diskKey);
+        if (!blob) continue;
         const fresh = document.createElement('canvas');
         fresh.width = backup.width || state.project.width;
         fresh.height = backup.height || state.project.height;
         const fctx = fresh.getContext('2d');
-        await drawBlobToCtx(backup.blob, fctx);
+        await drawBlobToCtx(blob, fctx);
+        layer._cachedDataUrl = null;
         freeCanvasMemory(layer.canvas);
         layer.canvas = fresh;
         layer.ctx = fctx;
@@ -3406,6 +3418,18 @@
     isSavingToDb = true;
     try {
       await checkAndRecoverGpuWipe();
+      // Защита: не сохраняем проект, если слои внезапно пустые (сбой GPU), а в резервной копии они непустые
+      const wipedLayer = state.layers.find((l) => {
+        if (l.type === 'folder') return false;
+        const b = lastKnownGoodBlobs.get(l.id);
+        return b && b.hasContent && !canvasHasContent(l.canvas);
+      });
+      if (wipedLayer) {
+        $('saveBadge').classList.remove('saving');
+        $('saveStatusText').textContent = 'Сбой GPU (защищено)';
+        showToast('Сбой GPU: автосохранение остановлено, чтобы не затереть бэкапы пустыми слоями', true);
+        return;
+      }
       $('saveBadge').classList.add('saving'); $('saveStatusText').textContent = 'Сохранение...';
       const data = await serializeProjectObjAsync();
       await Storage.saveProject(data); await Storage.setSetting('lastProjectId', data.id);
@@ -3425,7 +3449,7 @@
       const layerObj = createLayerObject(l.name, l.width || state.project.width, l.height || state.project.height, null, l.type || 'layer');
       layerObj.id = l.id || uid(); layerObj.parentId = l.parentId || null; layerObj.collapsed = !!l.collapsed; layerObj.visible = l.visible !== false; layerObj.x = l.x || 0; layerObj.y = l.y || 0;
       layerObj.opacity = typeof l.opacity === 'number' ? l.opacity : 1; layerObj.blendMode = l.blendMode || 'source-over';
-      if (l.dataUrl) { const img = await loadImageFromUrl(l.dataUrl); layerObj.ctx.drawImage(img, 0, 0); }
+      if (l.dataUrl) { const img = await loadImageFromUrl(l.dataUrl); layerObj.ctx.drawImage(img, 0, 0); layerObj._cachedDataUrl = l.dataUrl; }
       loadedLayers.push(layerObj);
     }
     state.layers = loadedLayers.length ? loadedLayers : [createLayerObject('Слой 1', state.project.width, state.project.height)];
@@ -4288,6 +4312,9 @@
       window.launchQueue.setConsumer(async (lp) => { if (lp.files?.length) { const f = await lp.files[0].getFile(); if (f) await openExternalFile(f, false); } });
     }
     window.addEventListener('resize', () => applyViewportTransform());
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) setTimeout(checkAndRecoverGpuWipe, 250); });
+    window.addEventListener('focus', () => { setTimeout(checkAndRecoverGpuWipe, 250); });
+    setInterval(() => { if (!isDrawingStroke && !document.hidden) checkAndRecoverGpuWipe(); }, 8000);
   }
 
 
